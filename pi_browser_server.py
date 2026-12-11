@@ -50,8 +50,9 @@ def _clean_singleton_locks(user_dir: Path) -> None:
                 pass
 
 
-def _ensure_page(profile: str = "default", force: bool = False):
+def _ensure_page(profile: str = "default", force: bool = False, headless: Optional[bool] = None):
     global _pw, _ctx, _page, _profile, _last_used
+    want_headless = True if headless is None else headless
     if _ctx is not None and _profile != profile:
         elapsed = time.time() - _last_used
         if not force and elapsed < BUSY_TTL_SEC:
@@ -73,9 +74,13 @@ def _ensure_page(profile: str = "default", force: bool = False):
         user_dir.mkdir(parents=True, exist_ok=True)
         _clean_singleton_locks(user_dir)
         exe = _find_chromium()
+        env = dict(os.environ)
+        if not want_headless:
+            env.setdefault("DISPLAY", ":99")
         kwargs: Dict[str, Any] = {
             "user_data_dir": str(user_dir),
-            "headless": True,
+            "headless": want_headless,
+            "env": env,
             "viewport": {"width": 1280, "height": 900},
             "locale": "ko-KR",
             "timezone_id": "Asia/Seoul",
@@ -125,6 +130,7 @@ class ActionItem(BaseModel):
 class ActRequest(BaseModel):
     profile: str = "default"
     force: bool = False
+    headless: Optional[bool] = None
     actions: List[ActionItem]
 
 
@@ -142,7 +148,7 @@ def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "6",
+        "version": "7",
         "chromium": _find_chromium(),
         "profile": _profile,
         "busy": busy,
@@ -186,7 +192,7 @@ def update():
 
 def _run_act(req: ActRequest) -> Dict[str, Any]:
     global _last_used
-    page = _ensure_page(req.profile, force=req.force)
+    page = _ensure_page(req.profile, force=req.force, headless=req.headless)
     results = []
     for a in req.actions:
         t = a.type
