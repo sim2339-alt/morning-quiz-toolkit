@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 import traceback
 import urllib.request
 from pathlib import Path
@@ -21,6 +22,8 @@ _pw = None
 _ctx = None
 _page = None
 _profile = "default"
+_last_used = 0.0
+BUSY_TTL_SEC = 180.0
 
 PROFILE_ROOT = Path.home() / ".pi-browser" / "profiles"
 PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
@@ -47,9 +50,15 @@ def _clean_singleton_locks(user_dir: Path) -> None:
                 pass
 
 
-def _ensure_page(profile: str = "default"):
-    global _pw, _ctx, _page, _profile
+def _ensure_page(profile: str = "default", force: bool = False):
+    global _pw, _ctx, _page, _profile, _last_used
     if _ctx is not None and _profile != profile:
+        elapsed = time.time() - _last_used
+        if not force and elapsed < BUSY_TTL_SEC:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Busy with profile '{_profile}' ({int(elapsed)}s ago). Wait or call /close first.",
+            )
         try:
             _ctx.close()
         except Exception:
@@ -82,6 +91,7 @@ def _ensure_page(profile: str = "default"):
         _ctx = _pw.chromium.launch_persistent_context(**kwargs)
         _ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         _page = _ctx.pages[0] if _ctx.pages else _ctx.new_page()
+    _last_used = time.time()
     return _page
 
 
@@ -114,6 +124,7 @@ class ActionItem(BaseModel):
 
 class ActRequest(BaseModel):
     profile: str = "default"
+    force: bool = False
     actions: List[ActionItem]
 
 
@@ -128,7 +139,14 @@ class CleanupRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "version": "6", "chromium": _find_chromium(), "profile": _profile}
+    busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
+    return {
+        "ok": True,
+        "version": "6",
+        "chromium": _find_chromium(),
+        "profile": _profile,
+        "busy": busy,
+    }
 
 
 @app.post("/upload")
@@ -138,7 +156,7 @@ def upload_file(req: UploadRequest):
         raise HTTPException(status_code=400, detail="Invalid filename")
     target = UPLOAD_ROOT / safe_name
     target.write_bytes(base64.b64decode(req.content_base64))
-    return {"ok": True, "filename": safe_name, "path": str(target), "size": target.stat().st_size}
+    return {"ok": True, "filename": safe_name, "path": str(target), "size": target.stat().stat().st_size if False else target.stat().st_size}
 
 
 @app.post("/cleanup")
@@ -167,7 +185,8 @@ def update():
 
 
 def _run_act(req: ActRequest) -> Dict[str, Any]:
-    page = _ensure_page(req.profile)
+    global _last_used
+    page = _ensure_page(req.profile, force=req.force)
     results = []
     for a in req.actions:
         t = a.type
@@ -184,11 +203,21 @@ def _run_act(req: ActRequest) -> Dict[str, Any]:
             elif a.text:
                 root.get_by_text(a.text).first.click(timeout=15000)
             results.append({"type": t})
+        elif t == "check" and a.selector is not None:
+            root.locator(a.selector).first.check(force=True, timeout=15000)
+            results.append({"type": t})
+        elif t == "select" and a.selector is not None:
+            root.locator(a.selector).first.select_option(a.value or "", timeout=15000)
+            results.append({"type": t})
         elif t == "mouse_click" and a.x is not None and a.y is not None:
             page.mouse.click(a.x, a.y)
             results.append({"type": t})
         elif t == "fill" and a.selector is not None:
             root.locator(a.selector).first.fill(a.value or "", timeout=15000)
+            results.append({"type": t})
+        elif t == "type" and a.selector is not None:
+            root.locator(a.selector).first.click(timeout=15000)
+            page.keyboard.type(a.value or "", delay=20)
             results.append({"type": t})
         elif t == "insert_text":
             page.keyboard.insert_text(a.text or "")
@@ -212,6 +241,7 @@ def _run_act(req: ActRequest) -> Dict[str, Any]:
             results.append({"type": t, "filename": target.name, "cleaned": a.cleanup is not False})
         else:
             raise HTTPException(status_code=400, detail=f"Unsupported action: {t}")
+    _last_used = time.time()
     return {"ok": True, "results": results, "snapshot": _snapshot(page)}
 
 
@@ -226,13 +256,14 @@ def act(req: ActRequest):
 
 
 def _run_close() -> Dict[str, Any]:
-    global _ctx, _page
+    global _ctx, _page, _last_used
     if _ctx is not None:
         try:
             _ctx.close()
         finally:
             _ctx = None
             _page = None
+            _last_used = 0.0
     return {"ok": True}
 
 
