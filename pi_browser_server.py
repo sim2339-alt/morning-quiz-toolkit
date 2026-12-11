@@ -89,6 +89,7 @@ def _ensure_page(profile: str = "default", force: bool = False, headless: Option
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-blink-features=AutomationControlled",
+                "--password-store=basic",
             ],
         }
         if exe:
@@ -148,7 +149,7 @@ def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "7",
+        "version": "8",
         "chromium": _find_chromium(),
         "profile": _profile,
         "busy": busy,
@@ -275,7 +276,11 @@ def _run_close() -> Dict[str, Any]:
 
 @app.post("/close")
 def close():
-    return _executor.submit(_run_close).result(timeout=30)
+    try:
+        return _executor.submit(_run_close).result(timeout=8)
+    except Exception:
+        threading.Timer(0.2, lambda: os._exit(0)).start()
+        return {"ok": True, "restarted": True}
 
 
 @app.post("/shutdown")
