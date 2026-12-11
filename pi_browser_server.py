@@ -2,6 +2,7 @@
 import os
 import shutil
 import threading
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -19,6 +20,7 @@ _profile = "default"
 
 PROFILE_ROOT = Path.home() / ".pi-browser" / "profiles"
 PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
+RAW_URL = "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/pi_browser_server.py"
 
 
 def _find_chromium() -> Optional[str]:
@@ -74,12 +76,15 @@ def _snapshot(page) -> Dict[str, Any]:
 class ActionItem(BaseModel):
     type: str
     url: Optional[str] = None
+    frame: Optional[str] = None
     selector: Optional[str] = None
     text: Optional[str] = None
     value: Optional[str] = None
     key: Optional[str] = None
     ms: Optional[int] = 1000
     js: Optional[str] = None
+    x: Optional[float] = None
+    y: Optional[float] = None
 
 
 class ActRequest(BaseModel):
@@ -89,7 +94,16 @@ class ActRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "chromium": _find_chromium(), "profile": _profile}
+    return {"ok": True, "version": "2", "chromium": _find_chromium(), "profile": _profile}
+
+
+@app.post("/update")
+def update():
+    with urllib.request.urlopen(RAW_URL, timeout=15) as r:
+        code = r.read()
+    Path("/opt/pi-browser/server.py").write_bytes(code)
+    threading.Timer(0.5, lambda: os._exit(0)).start()
+    return {"ok": True, "restarting": True}
 
 
 @app.post("/act")
@@ -99,20 +113,27 @@ def act(req: ActRequest):
         results = []
         for a in req.actions:
             t = a.type
+            root = page.frame_locator(a.frame) if a.frame else page
             if t == "goto" and a.url:
-                page.goto(a.url, wait_until="domcontentloaded", timeout=30000)
+                page.goto(a.url, wait_until="domcontentloaded", timeout=45000)
                 results.append({"type": t, "url": page.url})
             elif t == "wait":
                 page.wait_for_timeout(a.ms or 1000)
                 results.append({"type": t, "ms": a.ms or 1000})
             elif t == "click":
                 if a.selector:
-                    page.locator(a.selector).first.click(timeout=10000)
+                    root.locator(a.selector).first.click(timeout=15000)
                 elif a.text:
-                    page.get_by_text(a.text).first.click(timeout=10000)
+                    root.get_by_text(a.text).first.click(timeout=15000)
+                results.append({"type": t})
+            elif t == "mouse_click" and a.x is not None and a.y is not None:
+                page.mouse.click(a.x, a.y)
                 results.append({"type": t})
             elif t == "fill" and a.selector is not None:
-                page.locator(a.selector).first.fill(a.value or "", timeout=10000)
+                root.locator(a.selector).first.fill(a.value or "", timeout=15000)
+                results.append({"type": t})
+            elif t == "insert_text":
+                page.keyboard.insert_text(a.text or "")
                 results.append({"type": t})
             elif t == "press" and a.key:
                 page.keyboard.press(a.key)
