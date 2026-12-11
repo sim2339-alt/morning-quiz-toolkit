@@ -3,6 +3,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
+import subprocess
 import threading
 import traceback
 import urllib.request
@@ -127,7 +128,7 @@ class CleanupRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "version": "5", "chromium": _find_chromium(), "profile": _profile}
+    return {"ok": True, "version": "6", "chromium": _find_chromium(), "profile": _profile}
 
 
 @app.post("/upload")
@@ -238,6 +239,22 @@ def _run_close() -> Dict[str, Any]:
 @app.post("/close")
 def close():
     return _executor.submit(_run_close).result(timeout=30)
+
+
+@app.post("/shutdown")
+def shutdown():
+    try:
+        _executor.submit(_run_close).result(timeout=15)
+    except Exception:
+        pass
+    chk = subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True)
+    if chk.returncode != 0:
+        raise HTTPException(
+            status_code=403,
+            detail="NOPASSWD sudo not configured for shutdown",
+        )
+    threading.Timer(0.8, lambda: subprocess.Popen(["sudo", "-n", "shutdown", "-h", "now"])).start()
+    return {"ok": True, "shutting_down": True}
 
 
 if __name__ == "__main__":
