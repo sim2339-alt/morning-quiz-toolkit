@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+import os
+import shutil
+import threading
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from playwright.sync_api import sync_playwright
+import uvicorn
+
+app = FastAPI(title="sinypi-browser")
+_lock = threading.Lock()
+_pw = None
+_ctx = None
+_page = None
+_profile = "default"
+
+PROFILE_ROOT = Path.home() / ".pi-browser" / "profiles"
+PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
+
+
+def _find_chromium() -> Optional[str]:
+    for name in ("chromium", "chromium-browser", "google-chrome"):
+        p = shutil.which(name)
+        if p:
+            return p
+    return None
+
+
+def _ensure_page(profile: str = "default"):
+    global _pw, _ctx, _page, _profile
+    if _ctx is not None and _profile != profile:
+        try:
+            _ctx.close()
+        except Exception:
+            pass
+        _ctx = None
+        _page = None
+    if _pw is None:
+        _pw = sync_playwright().start()
+    if _ctx is None:
+        _profile = profile
+        user_dir = str(PROFILE_ROOT / profile)
+        exe = _find_chromium()
+        kwargs: Dict[str, Any] = {
+            "user_data_dir": user_dir,
+            "headless": True,
+            "viewport": {"width": 1280, "height": 900},
+            "locale": "ko-KR",
+            "timezone_id": "Asia/Seoul",
+            "args": ["--no-sandbox", "--disable-dev-shm-usage"],
+        }
+        if exe:
+            kwargs["executable_path"] = exe
+        _ctx = _pw.chromium.launch_persistent_context(**kwargs)
+        _page = _ctx.pages[0] if _ctx.pages else _ctx.new_page()
+    return _page
+
+
+def _snapshot(page) -> Dict[str, Any]:
+    try:
+        title = page.title()
+    except Exception:
+        title = ""
+    try:
+        text = page.inner_text("body")[:8000]
+    except Exception:
+        text = ""
+    return {"url": page.url, "title": title, "text": text}
+
+
+class ActionItem(BaseModel):
+    type: str
+    url: Optional[str] = None
+    selector: Optional[str] = None
+    text: Optional[str] = None
+    value: Optional[str] = None
+    key: Optional[str] = None
+    ms: Optional[int] = 1000
+    js: Optional[str] = None
+
+
+class ActRequest(BaseModel):
+    profile: str = "default"
+    actions: List[ActionItem]
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "chromium": _find_chromium(), "profile": _profile}
+
+
+@app.post("/act")
+def act(req: ActRequest):
+    with _lock:
+        page = _ensure_page(req.profile)
+        results = []
+        for a in req.actions:
+            t = a.type
+            if t == "goto" and a.url:
+                page.goto(a.url, wait_until="domcontentloaded", timeout=30000)
+                results.append({"type": t, "url": page.url})
+            elif t == "wait":
+                page.wait_for_timeout(a.ms or 1000)
+                results.append({"type": t, "ms": a.ms or 1000})
+            elif t == "click":
+                if a.selector:
+                    page.locator(a.selector).first.click(timeout=10000)
+                elif a.text:
+                    page.get_by_text(a.text).first.click(timeout=10000)
+                results.append({"type": t})
+            elif t == "fill" and a.selector is not None:
+                page.locator(a.selector).first.fill(a.value or "", timeout=10000)
+                results.append({"type": t})
+            elif t == "press" and a.key:
+                page.keyboard.press(a.key)
+                results.append({"type": t, "key": a.key})
+            elif t == "eval" and a.js:
+                val = page.evaluate(a.js)
+                results.append({"type": t, "result": val})
+            else:
+                raise HTTPException(status_code=400, detail=f"Unsupported action: {t}")
+        return {"ok": True, "results": results, "snapshot": _snapshot(page)}
+
+
+@app.post("/close")
+def close():
+    global _ctx, _page
+    with _lock:
+        if _ctx is not None:
+            try:
+                _ctx.close()
+            finally:
+                _ctx = None
+                _page = None
+        return {"ok": True}
+
+
+if __name__ == "__main__":
+    host = os.environ.get("PI_BROWSER_HOST", "0.0.0.0")
+    port = int(os.environ.get("PI_BROWSER_PORT", "80"))
+    uvicorn.run(app, host=host, port=port)
