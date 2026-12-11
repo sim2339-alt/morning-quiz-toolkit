@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import threading
+import traceback
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -13,7 +15,7 @@ from playwright.sync_api import sync_playwright
 import uvicorn
 
 app = FastAPI(title="sinypi-browser")
-_lock = threading.Lock()
+_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pw")
 _pw = None
 _ctx = None
 _page = None
@@ -34,6 +36,16 @@ def _find_chromium() -> Optional[str]:
     return None
 
 
+def _clean_singleton_locks(user_dir: Path) -> None:
+    for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        p = user_dir / lock_name
+        if p.exists() or p.is_symlink():
+            try:
+                p.unlink()
+            except Exception:
+                pass
+
+
 def _ensure_page(profile: str = "default"):
     global _pw, _ctx, _page, _profile
     if _ctx is not None and _profile != profile:
@@ -47,10 +59,12 @@ def _ensure_page(profile: str = "default"):
         _pw = sync_playwright().start()
     if _ctx is None:
         _profile = profile
-        user_dir = str(PROFILE_ROOT / profile)
+        user_dir = PROFILE_ROOT / profile
+        user_dir.mkdir(parents=True, exist_ok=True)
+        _clean_singleton_locks(user_dir)
         exe = _find_chromium()
         kwargs: Dict[str, Any] = {
-            "user_data_dir": user_dir,
+            "user_data_dir": str(user_dir),
             "headless": True,
             "viewport": {"width": 1280, "height": 900},
             "locale": "ko-KR",
@@ -107,7 +121,7 @@ class CleanupRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "version": "3", "chromium": _find_chromium(), "profile": _profile}
+    return {"ok": True, "version": "4", "chromium": _find_chromium(), "profile": _profile}
 
 
 @app.post("/upload")
@@ -145,68 +159,79 @@ def update():
     return {"ok": True, "restarting": True}
 
 
+def _run_act(req: ActRequest) -> Dict[str, Any]:
+    page = _ensure_page(req.profile)
+    results = []
+    for a in req.actions:
+        t = a.type
+        root = page.frame_locator(a.frame) if a.frame else page
+        if t == "goto" and a.url:
+            page.goto(a.url, wait_until="domcontentloaded", timeout=45000)
+            results.append({"type": t, "url": page.url})
+        elif t == "wait":
+            page.wait_for_timeout(a.ms or 1000)
+            results.append({"type": t, "ms": a.ms or 1000})
+        elif t == "click":
+            if a.selector:
+                root.locator(a.selector).first.click(timeout=15000)
+            elif a.text:
+                root.get_by_text(a.text).first.click(timeout=15000)
+            results.append({"type": t})
+        elif t == "mouse_click" and a.x is not None and a.y is not None:
+            page.mouse.click(a.x, a.y)
+            results.append({"type": t})
+        elif t == "fill" and a.selector is not None:
+            root.locator(a.selector).first.fill(a.value or "", timeout=15000)
+            results.append({"type": t})
+        elif t == "insert_text":
+            page.keyboard.insert_text(a.text or "")
+            results.append({"type": t})
+        elif t == "press" and a.key:
+            page.keyboard.press(a.key)
+            results.append({"type": t, "key": a.key})
+        elif t == "eval" and a.js:
+            val = page.evaluate(a.js)
+            results.append({"type": t, "result": val})
+        elif t == "upload_file" and a.selector is not None and a.value:
+            target = (UPLOAD_ROOT / Path(a.value).name).resolve()
+            if not target.exists() or target.parent != UPLOAD_ROOT.resolve():
+                raise HTTPException(status_code=400, detail=f"Upload file not found: {a.value}")
+            root.locator(a.selector).first.set_input_files(str(target), timeout=15000)
+            if a.cleanup is not False:
+                try:
+                    target.unlink()
+                except Exception:
+                    pass
+            results.append({"type": t, "filename": target.name, "cleaned": a.cleanup is not False})
+        else:
+            raise HTTPException(status_code=400, detail=f"Unsupported action: {t}")
+    return {"ok": True, "results": results, "snapshot": _snapshot(page)}
+
+
 @app.post("/act")
 def act(req: ActRequest):
-    with _lock:
-        page = _ensure_page(req.profile)
-        results = []
-        for a in req.actions:
-            t = a.type
-            root = page.frame_locator(a.frame) if a.frame else page
-            if t == "goto" and a.url:
-                page.goto(a.url, wait_until="domcontentloaded", timeout=45000)
-                results.append({"type": t, "url": page.url})
-            elif t == "wait":
-                page.wait_for_timeout(a.ms or 1000)
-                results.append({"type": t, "ms": a.ms or 1000})
-            elif t == "click":
-                if a.selector:
-                    root.locator(a.selector).first.click(timeout=15000)
-                elif a.text:
-                    root.get_by_text(a.text).first.click(timeout=15000)
-                results.append({"type": t})
-            elif t == "mouse_click" and a.x is not None and a.y is not None:
-                page.mouse.click(a.x, a.y)
-                results.append({"type": t})
-            elif t == "fill" and a.selector is not None:
-                root.locator(a.selector).first.fill(a.value or "", timeout=15000)
-                results.append({"type": t})
-            elif t == "insert_text":
-                page.keyboard.insert_text(a.text or "")
-                results.append({"type": t})
-            elif t == "press" and a.key:
-                page.keyboard.press(a.key)
-                results.append({"type": t, "key": a.key})
-            elif t == "eval" and a.js:
-                val = page.evaluate(a.js)
-                results.append({"type": t, "result": val})
-            elif t == "upload_file" and a.selector is not None and a.value:
-                target = (UPLOAD_ROOT / Path(a.value).name).resolve()
-                if not target.exists() or target.parent != UPLOAD_ROOT.resolve():
-                    raise HTTPException(status_code=400, detail=f"Upload file not found: {a.value}")
-                root.locator(a.selector).first.set_input_files(str(target), timeout=15000)
-                if a.cleanup is not False:
-                    try:
-                        target.unlink()
-                    except Exception:
-                        pass
-                results.append({"type": t, "filename": target.name, "cleaned": a.cleanup is not False})
-            else:
-                raise HTTPException(status_code=400, detail=f"Unsupported action: {t}")
-        return {"ok": True, "results": results, "snapshot": _snapshot(page)}
+    try:
+        return _executor.submit(_run_act, req).result(timeout=120)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}")
+
+
+def _run_close() -> Dict[str, Any]:
+    global _ctx, _page
+    if _ctx is not None:
+        try:
+            _ctx.close()
+        finally:
+            _ctx = None
+            _page = None
+    return {"ok": True}
 
 
 @app.post("/close")
 def close():
-    global _ctx, _page
-    with _lock:
-        if _ctx is not None:
-            try:
-                _ctx.close()
-            finally:
-                _ctx = None
-                _page = None
-        return {"ok": True}
+    return _executor.submit(_run_close).result(timeout=30)
 
 
 if __name__ == "__main__":
