@@ -278,13 +278,13 @@ def shutdown():
         _executor.submit(_run_close).result(timeout=15)
     except Exception:
         pass
-    chk = subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True)
+    chk = subprocess.run(["sudo", "-n", "/sbin/shutdown", "--help"], capture_output=True, text=True)
     if chk.returncode != 0:
         raise HTTPException(
             status_code=403,
-            detail="NOPASSWD sudo not configured for shutdown",
+            detail="NOPASSWD sudo not configured for /sbin/shutdown",
         )
-    threading.Timer(0.8, lambda: subprocess.Popen(["sudo", "-n", "shutdown", "-h", "now"])).start()
+    threading.Timer(0.8, lambda: subprocess.Popen(["sudo", "-n", "/sbin/shutdown", "-h", "now"])).start()
     return {"ok": True, "shutting_down": True}
 
 
