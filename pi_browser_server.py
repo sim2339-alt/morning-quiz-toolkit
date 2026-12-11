@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import base64
 import os
 import shutil
 import threading
@@ -20,6 +21,8 @@ _profile = "default"
 
 PROFILE_ROOT = Path.home() / ".pi-browser" / "profiles"
 PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
+UPLOAD_ROOT = Path("/tmp/pi-browser-uploads")
+UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
 RAW_URL = "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/pi_browser_server.py"
 
 
@@ -85,6 +88,7 @@ class ActionItem(BaseModel):
     js: Optional[str] = None
     x: Optional[float] = None
     y: Optional[float] = None
+    cleanup: Optional[bool] = True
 
 
 class ActRequest(BaseModel):
@@ -92,9 +96,44 @@ class ActRequest(BaseModel):
     actions: List[ActionItem]
 
 
+class UploadRequest(BaseModel):
+    filename: str
+    content_base64: str
+
+
+class CleanupRequest(BaseModel):
+    filename: Optional[str] = None
+
+
 @app.get("/health")
 def health():
-    return {"ok": True, "version": "2", "chromium": _find_chromium(), "profile": _profile}
+    return {"ok": True, "version": "3", "chromium": _find_chromium(), "profile": _profile}
+
+
+@app.post("/upload")
+def upload_file(req: UploadRequest):
+    safe_name = Path(req.filename).name
+    if not safe_name:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    target = UPLOAD_ROOT / safe_name
+    target.write_bytes(base64.b64decode(req.content_base64))
+    return {"ok": True, "filename": safe_name, "path": str(target), "size": target.stat().st_size}
+
+
+@app.post("/cleanup")
+def cleanup_files(req: Optional[CleanupRequest] = None):
+    removed = []
+    if req and req.filename:
+        target = UPLOAD_ROOT / Path(req.filename).name
+        if target.exists() and target.is_file():
+            target.unlink()
+            removed.append(target.name)
+    else:
+        for p in UPLOAD_ROOT.iterdir():
+            if p.is_file():
+                p.unlink()
+                removed.append(p.name)
+    return {"ok": True, "removed": removed}
 
 
 @app.post("/update")
@@ -141,6 +180,17 @@ def act(req: ActRequest):
             elif t == "eval" and a.js:
                 val = page.evaluate(a.js)
                 results.append({"type": t, "result": val})
+            elif t == "upload_file" and a.selector is not None and a.value:
+                target = (UPLOAD_ROOT / Path(a.value).name).resolve()
+                if not target.exists() or target.parent != UPLOAD_ROOT.resolve():
+                    raise HTTPException(status_code=400, detail=f"Upload file not found: {a.value}")
+                root.locator(a.selector).first.set_input_files(str(target), timeout=15000)
+                if a.cleanup is not False:
+                    try:
+                        target.unlink()
+                    except Exception:
+                        pass
+                results.append({"type": t, "filename": target.name, "cleaned": a.cleanup is not False})
             else:
                 raise HTTPException(status_code=400, detail=f"Unsupported action: {t}")
         return {"ok": True, "results": results, "snapshot": _snapshot(page)}
