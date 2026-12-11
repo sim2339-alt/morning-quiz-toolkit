@@ -69,11 +69,17 @@ def _ensure_page(profile: str = "default"):
             "viewport": {"width": 1280, "height": 900},
             "locale": "ko-KR",
             "timezone_id": "Asia/Seoul",
-            "args": ["--no-sandbox", "--disable-dev-shm-usage"],
+            "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "args": [
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-blink-features=AutomationControlled",
+            ],
         }
         if exe:
             kwargs["executable_path"] = exe
         _ctx = _pw.chromium.launch_persistent_context(**kwargs)
+        _ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         _page = _ctx.pages[0] if _ctx.pages else _ctx.new_page()
     return _page
 
@@ -121,7 +127,7 @@ class CleanupRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "version": "4", "chromium": _find_chromium(), "profile": _profile}
+    return {"ok": True, "version": "5", "chromium": _find_chromium(), "profile": _profile}
 
 
 @app.post("/upload")
