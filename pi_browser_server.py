@@ -77,7 +77,7 @@ def _ensure_page(profile: str = "default", force: bool = False, headless: Option
         env = dict(os.environ)
         if not want_headless:
             env.setdefault("DISPLAY", ":99")
-        mode = (ua_mode or "linux").lower()
+        mode = (ua_mode or "mobile").lower()
         if mode == "mobile":
             ua = "Mozilla/5.0 (Linux; Android 14; SM-S928N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
             vp = {"width": 390, "height": 844}
@@ -171,7 +171,7 @@ class ActRequest(BaseModel):
     profile: str = "default"
     force: bool = False
     headless: Optional[bool] = None
-    ua_mode: Optional[str] = None
+    ua_mode: Optional[str] = "mobile"
     actions: List[ActionItem]
 
 
@@ -189,7 +189,7 @@ def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "11",
+        "version": "12",
         "chromium": _find_chromium(),
         "profile": _profile,
         "busy": busy,
