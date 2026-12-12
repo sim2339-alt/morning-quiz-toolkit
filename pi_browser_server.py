@@ -50,7 +50,7 @@ def _clean_singleton_locks(user_dir: Path) -> None:
                 pass
 
 
-def _ensure_page(profile: str = "default", force: bool = False, headless: Optional[bool] = None):
+def _ensure_page(profile: str = "default", force: bool = False, headless: Optional[bool] = None, ua_mode: Optional[str] = None):
     global _pw, _ctx, _page, _profile, _last_used
     want_headless = True if headless is None else headless
     if _ctx is not None and _profile != profile:
@@ -77,14 +77,24 @@ def _ensure_page(profile: str = "default", force: bool = False, headless: Option
         env = dict(os.environ)
         if not want_headless:
             env.setdefault("DISPLAY", ":99")
+        mode = (ua_mode or "linux").lower()
+        if mode == "mobile":
+            ua = "Mozilla/5.0 (Linux; Android 14; SM-S928N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+            vp = {"width": 390, "height": 844}
+        elif mode == "windows":
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            vp = {"width": 1280, "height": 900}
+        else:
+            ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            vp = {"width": 1280, "height": 900}
         kwargs: Dict[str, Any] = {
             "user_data_dir": str(user_dir),
             "headless": want_headless,
             "env": env,
-            "viewport": {"width": 1280, "height": 900},
+            "viewport": vp,
             "locale": "ko-KR",
             "timezone_id": "Asia/Seoul",
-            "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "user_agent": ua,
             "args": [
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
@@ -92,6 +102,9 @@ def _ensure_page(profile: str = "default", force: bool = False, headless: Option
                 "--password-store=basic",
             ],
         }
+        if mode == "mobile":
+            kwargs["is_mobile"] = True
+            kwargs["has_touch"] = True
         if exe:
             kwargs["executable_path"] = exe
         _ctx = _pw.chromium.launch_persistent_context(**kwargs)
@@ -158,6 +171,7 @@ class ActRequest(BaseModel):
     profile: str = "default"
     force: bool = False
     headless: Optional[bool] = None
+    ua_mode: Optional[str] = None
     actions: List[ActionItem]
 
 
@@ -175,7 +189,7 @@ def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "10",
+        "version": "11",
         "chromium": _find_chromium(),
         "profile": _profile,
         "busy": busy,
@@ -225,7 +239,7 @@ def update():
 
 def _run_act(req: ActRequest) -> Dict[str, Any]:
     global _last_used, _page
-    page = _ensure_page(req.profile, force=req.force, headless=req.headless)
+    page = _ensure_page(req.profile, force=req.force, headless=req.headless, ua_mode=req.ua_mode)
     results = []
     for a in req.actions:
         t = a.type
