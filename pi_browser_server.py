@@ -97,8 +97,28 @@ def _ensure_page(profile: str = "default", force: bool = False, headless: Option
         _ctx = _pw.chromium.launch_persistent_context(**kwargs)
         _ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         _page = _ctx.pages[0] if _ctx.pages else _ctx.new_page()
+    elif _page is None or _page.is_closed():
+        _page = _ctx.pages[-1] if _ctx.pages else _ctx.new_page()
     _last_used = time.time()
     return _page
+
+
+def _list_tabs() -> List[Dict[str, Any]]:
+    if _ctx is None:
+        return []
+    tabs = []
+    for i, p in enumerate(_ctx.pages):
+        try:
+            title = p.title()
+        except Exception:
+            title = ""
+        tabs.append({
+            "index": i,
+            "url": p.url,
+            "title": title,
+            "active": p == _page,
+        })
+    return tabs
 
 
 def _snapshot(page) -> Dict[str, Any]:
@@ -110,7 +130,12 @@ def _snapshot(page) -> Dict[str, Any]:
         text = page.inner_text("body")[:8000]
     except Exception:
         text = ""
-    return {"url": page.url, "title": title, "text": text}
+    tab_count = len(_ctx.pages) if _ctx else 0
+    try:
+        tab_index = _ctx.pages.index(page) if (_ctx and page in _ctx.pages) else 0
+    except ValueError:
+        tab_index = 0
+    return {"url": page.url, "title": title, "text": text, "tab_count": tab_count, "tab_index": tab_index}
 
 
 class ActionItem(BaseModel):
@@ -118,6 +143,7 @@ class ActionItem(BaseModel):
     url: Optional[str] = None
     frame: Optional[str] = None
     selector: Optional[str] = None
+    index: Optional[int] = None
     text: Optional[str] = None
     value: Optional[str] = None
     key: Optional[str] = None
@@ -149,11 +175,17 @@ def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "9",
+        "version": "10",
         "chromium": _find_chromium(),
         "profile": _profile,
         "busy": busy,
+        "tab_count": len(_ctx.pages) if _ctx else 0,
     }
+
+
+@app.get("/tabs")
+def tabs():
+    return _executor.submit(lambda: {"ok": True, "tabs": _list_tabs()}).result(timeout=15)
 
 
 @app.post("/upload")
@@ -192,11 +224,41 @@ def update():
 
 
 def _run_act(req: ActRequest) -> Dict[str, Any]:
-    global _last_used
+    global _last_used, _page
     page = _ensure_page(req.profile, force=req.force, headless=req.headless)
     results = []
     for a in req.actions:
         t = a.type
+        if t == "tabs":
+            results.append({"type": t, "tabs": _list_tabs()})
+            continue
+        elif t == "switch_tab":
+            if not _ctx or not _ctx.pages:
+                raise HTTPException(status_code=400, detail="No open tabs")
+            idx = (len(_ctx.pages) - 1) if a.index is None else a.index
+            if idx < 0 or idx >= len(_ctx.pages):
+                raise HTTPException(status_code=400, detail=f"Tab index {idx} out of range (0..{len(_ctx.pages)-1})")
+            _page = _ctx.pages[idx]
+            page = _page
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
+            results.append({"type": t, "index": idx, "url": page.url})
+            continue
+        elif t == "close_tab":
+            if not _ctx or not _ctx.pages:
+                results.append({"type": t, "closed": False})
+                continue
+            target_page = page if a.index is None else (_ctx.pages[a.index] if 0 <= a.index < len(_ctx.pages) else None)
+            if target_page is None:
+                raise HTTPException(status_code=400, detail=f"Tab index {a.index} out of range")
+            closed_url = target_page.url
+            target_page.close()
+            _page = _ctx.pages[-1] if _ctx.pages else _ctx.new_page()
+            page = _page
+            results.append({"type": t, "closed_url": closed_url, "active_url": page.url})
+            continue
         root = page.frame_locator(a.frame) if a.frame else page
         if t == "goto" and a.url:
             page.goto(a.url, wait_until="domcontentloaded", timeout=45000)
