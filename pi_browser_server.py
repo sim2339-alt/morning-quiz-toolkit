@@ -18,6 +18,7 @@ import uvicorn
 
 app = FastAPI(title="sinypi-browser")
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pw")
+_state_cond = threading.Condition()
 _pw = None
 _ctx = None
 _page = None
@@ -172,6 +173,7 @@ class ActRequest(BaseModel):
     force: bool = False
     headless: Optional[bool] = None
     ua_mode: Optional[str] = "mobile"
+    wait_sec: int = 20
     actions: List[ActionItem]
 
 
@@ -189,7 +191,7 @@ def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "12",
+        "version": "13",
         "chromium": _find_chromium(),
         "profile": _profile,
         "busy": busy,
@@ -241,95 +243,130 @@ def _run_act(req: ActRequest) -> Dict[str, Any]:
     global _last_used, _page
     page = _ensure_page(req.profile, force=req.force, headless=req.headless, ua_mode=req.ua_mode)
     results = []
-    for a in req.actions:
+    for idx, a in enumerate(req.actions):
         t = a.type
-        if t == "tabs":
-            results.append({"type": t, "tabs": _list_tabs()})
-            continue
-        elif t == "switch_tab":
-            if not _ctx or not _ctx.pages:
-                raise HTTPException(status_code=400, detail="No open tabs")
-            idx = (len(_ctx.pages) - 1) if a.index is None else a.index
-            if idx < 0 or idx >= len(_ctx.pages):
-                raise HTTPException(status_code=400, detail=f"Tab index {idx} out of range (0..{len(_ctx.pages)-1})")
-            _page = _ctx.pages[idx]
-            page = _page
-            try:
-                page.bring_to_front()
-            except Exception:
-                pass
-            results.append({"type": t, "index": idx, "url": page.url})
-            continue
-        elif t == "close_tab":
-            if not _ctx or not _ctx.pages:
-                results.append({"type": t, "closed": False})
+        try:
+            if t == "tabs":
+                results.append({"type": t, "tabs": _list_tabs()})
                 continue
-            target_page = page if a.index is None else (_ctx.pages[a.index] if 0 <= a.index < len(_ctx.pages) else None)
-            if target_page is None:
-                raise HTTPException(status_code=400, detail=f"Tab index {a.index} out of range")
-            closed_url = target_page.url
-            target_page.close()
-            _page = _ctx.pages[-1] if _ctx.pages else _ctx.new_page()
-            page = _page
-            results.append({"type": t, "closed_url": closed_url, "active_url": page.url})
-            continue
-        root = page.frame_locator(a.frame) if a.frame else page
-        if t == "goto" and a.url:
-            page.goto(a.url, wait_until="domcontentloaded", timeout=45000)
-            results.append({"type": t, "url": page.url})
-        elif t == "wait":
-            page.wait_for_timeout(a.ms or 1000)
-            results.append({"type": t, "ms": a.ms or 1000})
-        elif t == "click":
-            if a.selector:
-                root.locator(a.selector).first.click(timeout=15000)
-            elif a.text:
-                root.get_by_text(a.text).first.click(timeout=15000)
-            results.append({"type": t})
-        elif t == "check" and a.selector is not None:
-            root.locator(a.selector).first.check(force=True, timeout=15000)
-            results.append({"type": t})
-        elif t == "select" and a.selector is not None:
-            root.locator(a.selector).first.select_option(a.value or "", timeout=15000)
-            results.append({"type": t})
-        elif t == "mouse_click" and a.x is not None and a.y is not None:
-            page.mouse.click(a.x, a.y)
-            results.append({"type": t})
-        elif t == "fill" and a.selector is not None:
-            root.locator(a.selector).first.fill(a.value or "", timeout=15000)
-            results.append({"type": t})
-        elif t == "type" and a.selector is not None:
-            root.locator(a.selector).first.click(timeout=15000)
-            page.keyboard.type(a.value or "", delay=20)
-            results.append({"type": t})
-        elif t == "insert_text":
-            page.keyboard.insert_text(a.text or "")
-            results.append({"type": t})
-        elif t == "press" and a.key:
-            page.keyboard.press(a.key)
-            results.append({"type": t, "key": a.key})
-        elif t == "eval" and a.js:
-            val = page.evaluate(a.js)
-            results.append({"type": t, "result": val})
-        elif t == "upload_file" and a.selector is not None and a.value:
-            target = (UPLOAD_ROOT / Path(a.value).name).resolve()
-            if not target.exists() or target.parent != UPLOAD_ROOT.resolve():
-                raise HTTPException(status_code=400, detail=f"Upload file not found: {a.value}")
-            root.locator(a.selector).first.set_input_files(str(target), timeout=15000)
-            if a.cleanup is not False:
+            elif t == "switch_tab":
+                if not _ctx or not _ctx.pages:
+                    raise HTTPException(status_code=400, detail="No open tabs")
+                tab_idx = (len(_ctx.pages) - 1) if a.index is None else a.index
+                if tab_idx < 0 or tab_idx >= len(_ctx.pages):
+                    raise HTTPException(status_code=400, detail=f"Tab index {tab_idx} out of range (0..{len(_ctx.pages)-1})")
+                _page = _ctx.pages[tab_idx]
+                page = _page
                 try:
-                    target.unlink()
+                    page.bring_to_front()
                 except Exception:
                     pass
-            results.append({"type": t, "filename": target.name, "cleaned": a.cleanup is not False})
-        else:
-            raise HTTPException(status_code=400, detail=f"Unsupported action: {t}")
+                results.append({"type": t, "index": tab_idx, "url": page.url})
+                continue
+            elif t == "close_tab":
+                if not _ctx or not _ctx.pages:
+                    results.append({"type": t, "closed": False})
+                    continue
+                target_page = page if a.index is None else (_ctx.pages[a.index] if 0 <= a.index < len(_ctx.pages) else None)
+                if target_page is None:
+                    raise HTTPException(status_code=400, detail=f"Tab index {a.index} out of range")
+                closed_url = target_page.url
+                target_page.close()
+                _page = _ctx.pages[-1] if _ctx.pages else _ctx.new_page()
+                page = _page
+                results.append({"type": t, "closed_url": closed_url, "active_url": page.url})
+                continue
+            root = page.frame_locator(a.frame) if a.frame else page
+            if t == "goto" and a.url:
+                page.goto(a.url, wait_until="domcontentloaded", timeout=45000)
+                results.append({"type": t, "url": page.url})
+            elif t == "wait":
+                page.wait_for_timeout(a.ms or 1000)
+                results.append({"type": t, "ms": a.ms or 1000})
+            elif t == "click":
+                if a.selector:
+                    root.locator(a.selector).first.click(timeout=15000)
+                elif a.text:
+                    root.get_by_text(a.text).first.click(timeout=15000)
+                results.append({"type": t})
+            elif t == "check" and a.selector is not None:
+                root.locator(a.selector).first.check(force=True, timeout=15000)
+                results.append({"type": t})
+            elif t == "select" and a.selector is not None:
+                root.locator(a.selector).first.select_option(a.value or "", timeout=15000)
+                results.append({"type": t})
+            elif t == "mouse_click" and a.x is not None and a.y is not None:
+                page.mouse.click(a.x, a.y)
+                results.append({"type": t})
+            elif t == "fill" and a.selector is not None:
+                root.locator(a.selector).first.fill(a.value or "", timeout=15000)
+                results.append({"type": t})
+            elif t == "type" and a.selector is not None:
+                root.locator(a.selector).first.click(timeout=15000)
+                page.keyboard.type(a.value or "", delay=20)
+                results.append({"type": t})
+            elif t == "insert_text":
+                page.keyboard.insert_text(a.text or "")
+                results.append({"type": t})
+            elif t == "press" and a.key:
+                page.keyboard.press(a.key)
+                results.append({"type": t, "key": a.key})
+            elif t == "eval" and a.js:
+                val = page.evaluate(a.js)
+                results.append({"type": t, "result": val})
+            elif t == "upload_file" and a.selector is not None and a.value:
+                target = (UPLOAD_ROOT / Path(a.value).name).resolve()
+                if not target.exists() or target.parent != UPLOAD_ROOT.resolve():
+                    raise HTTPException(status_code=400, detail=f"Upload file not found: {a.value}")
+                root.locator(a.selector).first.set_input_files(str(target), timeout=15000)
+                if a.cleanup is not False:
+                    try:
+                        target.unlink()
+                    except Exception:
+                        pass
+                results.append({"type": t, "filename": target.name, "cleaned": a.cleanup is not False})
+            else:
+                raise HTTPException(status_code=400, detail=f"Unsupported action: {t}")
+        except HTTPException:
+            raise
+        except Exception as e:
+            cur_url = ""
+            try:
+                cur_url = page.url
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "ok": False,
+                    "error": f"{type(e).__name__}: {e}",
+                    "action_index": idx,
+                    "action_type": t,
+                    "selector": a.selector,
+                    "text": a.text,
+                    "url": cur_url,
+                    "traceback": traceback.format_exc(limit=3),
+                },
+            )
     _last_used = time.time()
     return {"ok": True, "results": results, "snapshot": _snapshot(page)}
 
 
 @app.post("/act")
 def act(req: ActRequest):
+    wait_limit = max(0, min(req.wait_sec, 60))
+    if not req.force and wait_limit > 0:
+        deadline = time.time() + wait_limit
+        with _state_cond:
+            while (
+                _ctx is not None
+                and _profile != req.profile
+                and (time.time() - _last_used) < BUSY_TTL_SEC
+            ):
+                rem = deadline - time.time()
+                if rem <= 0:
+                    break
+                _state_cond.wait(timeout=min(rem, 1.0))
     try:
         return _executor.submit(_run_act, req).result(timeout=120)
     except HTTPException:
@@ -347,6 +384,8 @@ def _run_close() -> Dict[str, Any]:
             _ctx = None
             _page = None
             _last_used = 0.0
+            with _state_cond:
+                _state_cond.notify_all()
     return {"ok": True}
 
 
