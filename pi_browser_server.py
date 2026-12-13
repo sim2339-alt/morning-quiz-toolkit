@@ -9,7 +9,7 @@ import time
 import traceback
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -165,6 +165,9 @@ class ActionItem(BaseModel):
     js: Optional[str] = None
     x: Optional[float] = None
     y: Optional[float] = None
+    path: Optional[str] = None
+    file_path: Optional[str] = None
+    files: Optional[Union[str, List[str]]] = None
     cleanup: Optional[bool] = True
 
 
@@ -191,7 +194,7 @@ def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "13",
+        "version": "14",
         "chromium": _find_chromium(),
         "profile": _profile,
         "busy": busy,
@@ -211,7 +214,7 @@ def upload_file(req: UploadRequest):
         raise HTTPException(status_code=400, detail="Invalid filename")
     target = UPLOAD_ROOT / safe_name
     target.write_bytes(base64.b64decode(req.content_base64))
-    return {"ok": True, "filename": safe_name, "path": str(target), "size": target.stat().stat().st_size if False else target.stat().st_size}
+    return {"ok": True, "filename": safe_name, "path": str(target), "size": target.stat().st_size}
 
 
 @app.post("/cleanup")
@@ -237,6 +240,44 @@ def update():
     Path("/opt/pi-browser/server.py").write_bytes(code)
     threading.Timer(0.5, lambda: os._exit(0)).start()
     return {"ok": True, "restarting": True}
+
+
+def _resolve_upload_paths(values: Any) -> List[Path]:
+    """Resolve one or many file references to real files inside UPLOAD_ROOT."""
+    if values is None:
+        raise HTTPException(status_code=400, detail="set_input_files needs path, file_path or files")
+    if isinstance(values, (str, os.PathLike)):
+        raw_list = [str(values)]
+    elif isinstance(values, (list, tuple)):
+        raw_list = [str(v) for v in values]
+    else:
+        raise HTTPException(status_code=400, detail="set_input_files accepts a string or a list of strings")
+    raw_list = [r.strip() for r in raw_list if str(r).strip()]
+    if not raw_list:
+        raise HTTPException(status_code=400, detail="set_input_files needs at least one file")
+    root = UPLOAD_ROOT.resolve()
+    resolved: List[Path] = []
+    missing: List[str] = []
+    for raw in raw_list:
+        p = Path(raw)
+        cand = p if p.is_absolute() else (root / raw)
+        try:
+            rp = cand.resolve()
+        except Exception:
+            missing.append(raw)
+            continue
+        if rp != root and root not in rp.parents:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Refusing path outside upload dir: {raw} (only files under {root} are allowed)",
+            )
+        if not rp.is_file():
+            missing.append(raw)
+            continue
+        resolved.append(rp)
+    if missing:
+        raise HTTPException(status_code=400, detail=f"File not found in upload dir {root}: {missing}")
+    return resolved
 
 
 def _run_act(req: ActRequest) -> Dict[str, Any]:
@@ -325,6 +366,20 @@ def _run_act(req: ActRequest) -> Dict[str, Any]:
                     except Exception:
                         pass
                 results.append({"type": t, "filename": target.name, "cleaned": a.cleanup is not False})
+            elif t == "set_input_files":
+                if a.selector is None:
+                    raise HTTPException(status_code=400, detail="set_input_files needs selector")
+                raw = a.files if a.files is not None else (a.path if a.path is not None else (a.file_path if a.file_path is not None else a.value))
+                paths = _resolve_upload_paths(raw)
+                file_list = [str(p) for p in paths]
+                root.locator(a.selector).first.set_input_files(file_list, timeout=15000)
+                results.append({
+                    "type": t,
+                    "selector": a.selector,
+                    "files": file_list,
+                    "names": [p.name for p in paths],
+                    "count": len(file_list),
+                })
             else:
                 raise HTTPException(status_code=400, detail=f"Unsupported action: {t}")
         except HTTPException:
