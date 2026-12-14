@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
+import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import importlib
+import importlib.util
+import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -31,6 +36,34 @@ PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
 UPLOAD_ROOT = Path("/tmp/pi-browser-uploads")
 UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
 RAW_URL = "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/pi_browser_server.py"
+
+# --- Tapo P110 smart plug (python-kasa, KLAP) ---------------------------------
+# The password is only ever read from the config file written by POST /tapo/config.
+# It is never logged, echoed back, or committed to the repository.
+TAPO_CONFIG_PATH = Path(os.environ.get("TAPO_CONFIG_PATH", "/opt/pi-browser/tapo_config.json"))
+TAPO_FALLBACK_CONFIG_PATH = Path.home() / ".pi-browser" / "tapo_config.json"
+_tapo_lock = threading.Lock()
+_kasa_install_lock = threading.Lock()
+_kasa_module = None
+_kasa_install_state: Dict[str, Any] = {"state": "unknown", "error": None}
+
+
+def _kasa_installed() -> bool:
+    try:
+        return importlib.util.find_spec("kasa") is not None
+    except Exception:
+        return False
+
+
+def _background_ensure_kasa() -> None:
+    """Warm python-kasa right after the credentials land, so the first /tapo/* call is fast."""
+    try:
+        _ensure_kasa()
+        _kasa_install_state["state"] = "installed"
+    except Exception as e:
+        detail = getattr(e, "detail", None) or f"{type(e).__name__}: {e}"
+        _kasa_install_state["state"] = "failed"
+        _kasa_install_state["error"] = str(detail)[:400]
 
 
 def _find_chromium() -> Optional[str]:
@@ -189,16 +222,211 @@ class CleanupRequest(BaseModel):
     filename: Optional[str] = None
 
 
+class TapoConfigRequest(BaseModel):
+    host: str = "192.168.219.128"
+    email: str
+    password: str
+
+
+class TapoCycleRequest(BaseModel):
+    delay_s: int = 5
+
+
+def _tapo_find_config() -> Optional[Path]:
+    for cand in (TAPO_CONFIG_PATH, TAPO_FALLBACK_CONFIG_PATH):
+        try:
+            if cand.is_file():
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+def _tapo_load_config() -> Dict[str, Any]:
+    p = _tapo_find_config()
+    if p is None:
+        raise HTTPException(status_code=400, detail="Tapo not configured. POST /tapo/config first.")
+    try:
+        data = json.loads(p.read_text())
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"tapo config unreadable: {type(e).__name__}: {e}")
+    if not isinstance(data, dict) or not data.get("host") or not data.get("password"):
+        raise HTTPException(status_code=400, detail={"error": "tapo config missing host/password", "path": str(p)})
+    return data
+
+
+def _ensure_kasa():
+    """Import python-kasa, installing it into this interpreter once on first use."""
+    global _kasa_module
+    if _kasa_module is not None:
+        return _kasa_module
+    try:
+        import kasa  # type: ignore
+        _kasa_module = kasa
+        return kasa
+    except Exception:
+        pass
+    with _kasa_install_lock:
+        if _kasa_module is not None:
+            return _kasa_module
+        try:
+            import kasa  # type: ignore
+            _kasa_module = kasa
+            return kasa
+        except Exception:
+            pass
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--quiet", "python-kasa"]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        except Exception as e:
+            raise HTTPException(
+                status_code=503,
+                detail={"error": f"python-kasa install failed: {type(e).__name__}: {e}", "cmd": " ".join(cmd)},
+            )
+        if proc.returncode != 0:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "python-kasa install failed",
+                    "cmd": " ".join(cmd),
+                    "returncode": proc.returncode,
+                    "stderr": ((proc.stderr or proc.stdout or "").strip())[-800:],
+                },
+            )
+        importlib.invalidate_caches()
+        try:
+            import kasa  # type: ignore
+        except Exception as e:
+            raise HTTPException(
+                status_code=503,
+                detail={"error": f"python-kasa installed but import failed: {type(e).__name__}: {e}", "cmd": " ".join(cmd)},
+            )
+        _kasa_module = kasa
+        return kasa
+
+
+def _tapo_power_w(dev, kasa) -> Optional[float]:
+    getters = []
+    module_enum = getattr(kasa, "Module", None)
+    if module_enum is not None and hasattr(module_enum, "Energy"):
+        getters.append(lambda: dev.modules[module_enum.Energy].current_consumption)
+    getters.append(lambda: dev.current_consumption)
+    getters.append(lambda: getattr(dev, "current_power", None))
+    for get in getters:
+        try:
+            v = get()
+        except Exception:
+            continue
+        if v is None:
+            continue
+        try:
+            return round(float(v), 2)
+        except Exception:
+            continue
+    try:
+        return round(float(dev.emeter_realtime.get("power", 0.0)), 2)
+    except Exception:
+        return None
+
+
+async def _tapo_connect(kasa, cfg: Dict[str, Any]):
+    host = str(cfg["host"]).strip()
+    kwargs: Dict[str, Any] = {"username": cfg.get("email"), "password": cfg.get("password")}
+    dev = None
+    last_err: Optional[Exception] = None
+    for extra in ({"timeout": 10, "discovery_timeout": 5}, {"timeout": 10}, {}):
+        try:
+            dev = await kasa.Discover.discover_single(host, **kwargs, **extra)
+            break
+        except TypeError as e:  # signature differs between python-kasa releases
+            last_err = e
+            continue
+    if dev is None:
+        detail = f" ({last_err})" if last_err else ""
+        raise RuntimeError(f"Tapo device not found or not answering at {host}{detail}")
+    await dev.update()
+    return dev
+
+
+async def _tapo_run(kasa, cfg: Dict[str, Any], action: str, delay_s: int) -> Dict[str, Any]:
+    dev = await _tapo_connect(kasa, cfg)
+    try:
+        if action == "on":
+            await dev.turn_on()
+        elif action == "off":
+            await dev.turn_off()
+        elif action == "cycle":
+            await dev.turn_off()
+            await asyncio.sleep(delay_s)
+            await dev.turn_on()
+        if action in ("on", "off", "cycle"):
+            await asyncio.sleep(0.5)
+            await dev.update()
+        payload: Dict[str, Any] = {
+            "ok": True,
+            "alias": getattr(dev, "alias", None),
+            "model": getattr(dev, "model", None),
+            "is_on": bool(getattr(dev, "is_on", False)),
+            "current_power_w": _tapo_power_w(dev, kasa),
+        }
+        if action == "cycle":
+            payload["delay_s"] = delay_s
+        return payload
+    finally:
+        closer = getattr(dev, "disconnect", None)
+        if callable(closer):
+            try:
+                res = closer()
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:
+                pass
+
+
+def _tapo_action(action: str, delay_s: int = 0) -> Dict[str, Any]:
+    cfg = _tapo_load_config()
+    kasa = _ensure_kasa()
+    overall = 45 + (delay_s if action == "cycle" else 0)
+    if not _tapo_lock.acquire(timeout=overall):
+        raise HTTPException(status_code=503, detail="Another Tapo operation is still running")
+
+    async def _runner():
+        return await asyncio.wait_for(_tapo_run(kasa, cfg, action, delay_s), timeout=overall)
+
+    try:
+        return asyncio.run(_runner())
+    except HTTPException:
+        raise
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=504,
+            detail={"error": f"Tapo {action} timed out after {overall}s", "host": cfg.get("host")},
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "error": f"{type(e).__name__}: {e}",
+                "action": action,
+                "host": cfg.get("host"),
+                "hint": "sinypi must reach the plug on the home LAN (192.168.219.x); credentials are the Tapo cloud account email/password (KLAP)",
+            },
+        )
+    finally:
+        _tapo_lock.release()
+
+
 @app.get("/health")
 def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "14",
+        "version": "15",
         "chromium": _find_chromium(),
         "profile": _profile,
         "busy": busy,
         "tab_count": len(_ctx.pages) if _ctx else 0,
+        "tapo_configured": _tapo_find_config() is not None,
     }
 
 
@@ -231,6 +459,86 @@ def cleanup_files(req: Optional[CleanupRequest] = None):
                 p.unlink()
                 removed.append(p.name)
     return {"ok": True, "removed": removed}
+
+
+@app.post("/tapo/config")
+def tapo_config_set(req: TapoConfigRequest):
+    host = (req.host or "").strip() or "192.168.219.128"
+    email = (req.email or "").strip()
+    password = req.password or ""
+    if not email or not password:
+        raise HTTPException(status_code=400, detail="email and password are required")
+    target = TAPO_CONFIG_PATH
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        target = TAPO_FALLBACK_CONFIG_PATH
+        target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "host": host,
+        "email": email,
+        "password": password,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    tmp = target.with_name(target.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(payload, f)
+    os.chmod(str(tmp), 0o600)
+    os.replace(str(tmp), str(target))
+    os.chmod(str(target), 0o600)
+    threading.Thread(target=_background_ensure_kasa, daemon=True).start()
+    return {
+        "ok": True,
+        "host": host,
+        "email": email,
+        "path": str(target),
+        "kasa_installed": _kasa_installed(),
+    }
+
+
+@app.get("/tapo/config")
+def tapo_config_get():
+    p = _tapo_find_config()
+    if p is None:
+        return {"ok": True, "configured": False}
+    try:
+        data = json.loads(p.read_text())
+    except Exception as e:
+        return {"ok": False, "configured": True, "path": str(p), "error": f"{type(e).__name__}: {e}"}
+    return {
+        "ok": True,
+        "configured": True,
+        "host": data.get("host"),
+        "email": data.get("email"),
+        "has_password": bool(data.get("password")),
+        "updated_at": data.get("updated_at"),
+        "path": str(p),
+        "kasa_installed": _kasa_installed(),
+        "kasa_install_state": _kasa_install_state,
+    }
+
+
+@app.get("/tapo/status")
+def tapo_status():
+    return _tapo_action("status")
+
+
+@app.post("/tapo/on")
+def tapo_on():
+    return _tapo_action("on")
+
+
+@app.post("/tapo/off")
+def tapo_off():
+    return _tapo_action("off")
+
+
+@app.post("/tapo/cycle")
+def tapo_cycle(req: Optional[TapoCycleRequest] = None):
+    delay = 5 if req is None or req.delay_s is None else int(req.delay_s)
+    delay = max(1, min(delay, 120))
+    return _tapo_action("cycle", delay_s=delay)
 
 
 @app.post("/update")
