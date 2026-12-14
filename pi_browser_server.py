@@ -4,6 +4,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import importlib
 import importlib.util
+import ipaddress
 import json
 import os
 import shutil
@@ -435,12 +436,90 @@ def _tapo_action(action: str, delay_s: int = 0) -> Dict[str, Any]:
         _tapo_lock.release()
 
 
+@app.get("/net")
+def net():
+    def run_command(args):
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, timeout=8)
+            if result.returncode:
+                return result.stdout, result.stderr.strip() or f"{args[0]} exited {result.returncode}"
+            return result.stdout, None
+        except Exception as exc:
+            return "", str(exc)
+
+    addr, addr_error = run_command(["ip", "-br", "addr"])
+    route, route_error = run_command(["ip", "route"])
+    nmcli = {"available": False, "output": "", "error": None}
+    try:
+        nmcli["available"] = bool(shutil.which("nmcli"))
+        if nmcli["available"]:
+            nmcli["output"], nmcli["error"] = run_command(
+                ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev"]
+            )
+        else:
+            nmcli["error"] = "nmcli not found"
+    except Exception as exc:
+        nmcli["error"] = str(exc)
+
+    interfaces = []
+    checked = []
+    for line in addr.splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        iface, state = fields[:2]
+        if iface in ("lo", "tailscale0") or state not in ("UP", "UNKNOWN"):
+            continue
+        ipv4 = []
+        for cidr in fields[2:]:
+            try:
+                ipaddress.IPv4Interface(cidr)
+            except ValueError:
+                continue
+            ipv4.append(cidr)
+
+        if not ipv4:
+            interfaces.append({"iface": iface, "state": state, "ipv4": [], "external_ip": None, "error": "no IPv4 address"})
+            continue
+
+        checked.append(iface)
+        external_ip = error = None
+        try:
+            result = subprocess.run(
+                ["curl", "-s", "--max-time", "4", "--interface", iface, "https://api.ipify.org"],
+                capture_output=True, text=True, timeout=8,
+            )
+            try:
+                external_ip = str(ipaddress.IPv4Address(result.stdout.strip()))
+            except ValueError:
+                error = result.stdout
+            if result.returncode:
+                external_ip = None
+                error = error or result.stderr.strip() or f"curl exited {result.returncode}"
+        except Exception as exc:
+            error = str(exc)
+        interfaces.append({
+            "iface": iface, "state": state, "ipv4": ipv4,
+            "external_ip": external_ip, "error": error,
+        })
+
+    return {
+        "ok": True,
+        "ip_addr": addr or addr_error or "",
+        "ip_route": route or route_error or "",
+        "default_routes": [line for line in route.splitlines() if line.startswith("default ")],
+        "nmcli": nmcli,
+        "interfaces": interfaces,
+        "external_ip_checked": checked,
+    }
+
+
 @app.get("/health")
 def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "15",
+        "version": "16",
         "chromium": _find_chromium(),
         "profile": _profile,
         "busy": busy,
