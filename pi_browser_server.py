@@ -57,6 +57,9 @@ def _kasa_installed() -> bool:
 
 def _background_ensure_kasa() -> None:
     """Warm python-kasa right after the credentials land, so the first /tapo/* call is fast."""
+    if _kasa_install_state.get("state") == "installing":
+        return
+    _kasa_install_state["state"] = "installing"
     try:
         _ensure_kasa()
         _kasa_install_state["state"] = "installed"
@@ -64,6 +67,15 @@ def _background_ensure_kasa() -> None:
         detail = getattr(e, "detail", None) or f"{type(e).__name__}: {e}"
         _kasa_install_state["state"] = "failed"
         _kasa_install_state["error"] = str(detail)[:400]
+
+
+def _kasa_version() -> Optional[str]:
+    try:
+        from importlib.metadata import version as _pkg_version
+
+        return _pkg_version("python-kasa")
+    except Exception:
+        return None
 
 
 def _find_chromium() -> Optional[str]:
@@ -507,12 +519,17 @@ def tapo_config_set(req: TapoConfigRequest):
 @app.get("/tapo/config")
 def tapo_config_get():
     p = _tapo_find_config()
+    status = {
+        "kasa_installed": _kasa_installed(),
+        "kasa_version": _kasa_version(),
+        "kasa_install_state": dict(_kasa_install_state),
+    }
     if p is None:
-        return {"ok": True, "configured": False}
+        return {"ok": True, "configured": False, **status}
     try:
         data = json.loads(p.read_text())
     except Exception as e:
-        return {"ok": False, "configured": True, "path": str(p), "error": f"{type(e).__name__}: {e}"}
+        return {"ok": False, "configured": True, "path": str(p), "error": f"{type(e).__name__}: {e}", **status}
     return {
         "ok": True,
         "configured": True,
@@ -521,8 +538,7 @@ def tapo_config_get():
         "has_password": bool(data.get("password")),
         "updated_at": data.get("updated_at"),
         "path": str(p),
-        "kasa_installed": _kasa_installed(),
-        "kasa_install_state": _kasa_install_state,
+        **status,
     }
 
 
