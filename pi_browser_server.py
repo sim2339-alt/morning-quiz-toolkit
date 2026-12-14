@@ -384,7 +384,14 @@ async def _tapo_run(kasa, cfg: Dict[str, Any], action: str, delay_s: int) -> Dic
 
 
 def _tapo_action(action: str, delay_s: int = 0) -> Dict[str, Any]:
-    cfg = _tapo_load_config()
+    try:
+        cfg = _tapo_load_config()
+    except HTTPException:
+        # Warm python-kasa in the background even before credentials land, so the
+        # first real /tapo/* call after POST /tapo/config is not stuck in pip.
+        if _kasa_install_state.get("state") == "unknown" and not _kasa_installed():
+            threading.Thread(target=_background_ensure_kasa, daemon=True).start()
+        raise
     kasa = _ensure_kasa()
     overall = 45 + (delay_s if action == "cycle" else 0)
     if not _tapo_lock.acquire(timeout=overall):
