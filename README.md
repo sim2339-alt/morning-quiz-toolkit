@@ -21,6 +21,15 @@ python3 quiz_generator.py
 python3 ipo_scraper.py
 ```
 
+### 3. 🖥️ 미니 PC(sinymini) 원클릭 풀세트 설치 (`mini-setup.sh`)
+- Ubuntu 24.04 x86_64(T9 미니 PC) 한 대를 `sinypi`와 같은 원격 브라우저 서버로 만듭니다. Tailscale exit node용 IP 포워딩, `pi-browser`(Playwright Chromium 브라우저 서버 :80), `pi-vnc`(noVNC :6080), `xrdp`(원격 데스크톱 :3389), ssh, 한글 입력기(`fcitx5-hangul`)를 한 번에 설치합니다.
+```bash
+curl -fsSL https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/mini-setup.sh -o /tmp/mini-setup.sh
+bash /tmp/mini-setup.sh
+```
+- 몇 번 다시 실행해도 결과가 같은 멱등 스크립트이며, 마지막에 `/health` 응답과 `pi-browser`·`pi-vnc`·`xrdp`·`ssh` 상태를 출력합니다.
+- 전제: `tailscale up`으로 이미 로그인돼 있어야 `100.x` 주소에 바인딩됩니다(없으면 `127.0.0.1`에 묶고 경고).
+
 ---
 
 ## 💡 오픈소스 기반
