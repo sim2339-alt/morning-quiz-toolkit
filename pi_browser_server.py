@@ -2,17 +2,20 @@
 import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import http.cookiejar
 import importlib
 import importlib.util
 import ipaddress
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -246,6 +249,12 @@ class TapoCycleRequest(BaseModel):
     delay_s: int = 5
 
 
+class LteRebootRequest(BaseModel):
+    wait: bool = True
+    timeout_sec: int = 90
+    dry_run: bool = False
+
+
 def _tapo_find_config() -> Optional[Path]:
     for cand in (TAPO_CONFIG_PATH, TAPO_FALLBACK_CONFIG_PATH):
         try:
@@ -437,6 +446,186 @@ def _tapo_action(action: str, delay_s: int = 0) -> Dict[str, Any]:
         _tapo_lock.release()
 
 
+# --- LTE router (UFI-JZ_V3.0.0, http://192.168.42.129) ------------------------
+# :81 (pi-browser-lte) reaches the USB-tethered LTE router; the cgroup mark sends
+# this process's traffic out of the LTE dongle, so the external IP read here is
+# the LTE line's IP. The router admin UI is backed by a plain form-encoded API:
+#   login   POST /api/loginInfo/loginWithPwd2PC?locale=en   account=useradmin&pwd=***
+#   reboot  POST /api/system/fun?locale=en                  type=0
+LTE_ROUTER_URL = os.environ.get("LTE_ROUTER_URL", "http://192.168.42.129").rstrip("/")
+LTE_ROUTER_USER = os.environ.get("LTE_ROUTER_USER", "useradmin")
+LTE_ROUTER_PASSWORD = os.environ.get("LTE_ROUTER_PASSWORD", "admin")
+LTE_LOGIN_PATH = "/api/loginInfo/loginWithPwd2PC?locale=en"
+LTE_FUN_PATH = "/api/system/fun?locale=en"
+LTE_REBOOT_TYPE = os.environ.get("LTE_REBOOT_TYPE", "0")
+IP_PROBE_URL = os.environ.get("IP_PROBE_URL", "https://api.ipify.org")
+_lte_lock = threading.Lock()
+
+
+def _lte_post(opener, path: str, body: str, timeout: float = 10.0) -> str:
+    req = urllib.request.Request(
+        LTE_ROUTER_URL + path,
+        data=body.encode(),
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": LTE_ROUTER_URL,
+            "Referer": LTE_ROUTER_URL + "/",
+            "User-Agent": "Mozilla/5.0 (sinypi-lte)",
+        },
+        method="POST",
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def _lte_login():
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    body = urllib.parse.urlencode({"account": LTE_ROUTER_USER, "pwd": LTE_ROUTER_PASSWORD})
+    try:
+        raw = _lte_post(opener, LTE_LOGIN_PATH, body)
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": f"router login request failed: {type(e).__name__}: {e}", "router": LTE_ROUTER_URL},
+        )
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "router login returned non-JSON", "raw": raw[:200], "router": LTE_ROUTER_URL},
+        )
+    if str(payload.get("code")) != "1":
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "router login rejected", "code": payload.get("code"), "msg": payload.get("msg"), "router": LTE_ROUTER_URL},
+        )
+    return opener, payload
+
+
+def _lte_trigger_reboot() -> Dict[str, Any]:
+    opener, login = _lte_login()
+    out: Dict[str, Any] = {
+        "login_code": login.get("code"),
+        "action": f"POST {LTE_FUN_PATH} type={LTE_REBOOT_TYPE}",
+        "sent": True,
+        "response": None,
+        "error": None,
+    }
+    try:
+        out["response"] = _lte_post(opener, LTE_FUN_PATH, "type=" + str(LTE_REBOOT_TYPE), timeout=15.0)[:300]
+    except Exception as e:
+        # The router drops the connection as soon as it starts rebooting.
+        out["error"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+def _external_ip(timeout: float = 4.0):
+    try:
+        res = subprocess.run(
+            ["curl", "-s", "--max-time", str(timeout), IP_PROBE_URL],
+            capture_output=True, text=True, timeout=timeout + 3,
+        )
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+    if res.returncode:
+        return None, res.stderr.strip() or f"curl exited {res.returncode}"
+    value = res.stdout.strip()
+    try:
+        return str(ipaddress.IPv4Address(value)), None
+    except ValueError:
+        return None, value[:120] or "empty response"
+
+
+def _lte_router_reachable(timeout: float = 3.0) -> bool:
+    parts = urllib.parse.urlsplit(LTE_ROUTER_URL)
+    host = parts.hostname or "192.168.42.129"
+    prt = parts.port or 80
+    try:
+        with socket.create_connection((host, prt), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+@app.get("/lte/ip")
+def lte_ip():
+    ip, err = _external_ip()
+    return {"ok": ip is not None, "external_ip": ip, "error": err, "port": port, "router_url": LTE_ROUTER_URL}
+
+
+@app.post("/lte/reboot")
+def lte_reboot(req: Optional[LteRebootRequest] = None):
+    wait = bool(req.wait) if req is not None else True
+    timeout_sec = int(req.timeout_sec) if req is not None and req.timeout_sec is not None else 90
+    timeout_sec = max(10, min(timeout_sec, 300))
+    dry_run = bool(req.dry_run) if req is not None else False
+    if not _lte_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another LTE reboot is already running")
+    try:
+        started = time.time()
+        before_ip, before_err = _external_ip()
+        result: Dict[str, Any] = {
+            "ok": True,
+            "port": port,
+            "router_url": LTE_ROUTER_URL,
+            "before_ip": before_ip,
+            "before_ip_error": before_err,
+            "router_reachable_before": _lte_router_reachable(),
+            "wait": wait,
+            "timeout_sec": timeout_sec,
+            "dry_run": dry_run,
+        }
+        if dry_run:
+            opener, login = _lte_login()
+            result["trigger"] = {"login_code": login.get("code"), "sent": False}
+            result["note"] = "dry_run: logged in only, no reboot request sent"
+            return result
+
+        trigger_started = time.time()
+        result["trigger"] = _lte_trigger_reboot()
+        result["trigger_elapsed_sec"] = round(time.time() - trigger_started, 1)
+        if not wait:
+            return result
+
+        down_sec = None
+        after_ip = None
+        samples: List[Dict[str, Any]] = []
+        while time.time() - started < timeout_sec:
+            time.sleep(3)
+            ip, _err = _external_ip()
+            elapsed = round(time.time() - started, 1)
+            if len(samples) < 60:
+                samples.append({"t": elapsed, "ip": ip})
+            if down_sec is None:
+                if ip is None or not _lte_router_reachable(timeout=2.0):
+                    down_sec = elapsed
+                continue
+            if ip is not None:
+                after_ip = ip
+                break
+
+        result.update({
+            "after_ip": after_ip,
+            "changed": bool(before_ip and after_ip and before_ip != after_ip),
+            "elapsed_sec": round(time.time() - started, 1),
+            "down_sec": down_sec,
+            "router_reachable_after": _lte_router_reachable(),
+            "samples": samples,
+        })
+        if down_sec is None:
+            result["ok"] = False
+            result["note"] = f"no router drop seen within {timeout_sec}s — the reboot may not have started"
+        elif after_ip is None:
+            result["ok"] = False
+            result["note"] = f"router dropped at {down_sec}s but the external IP did not answer within {timeout_sec}s"
+        return result
+    finally:
+        _lte_lock.release()
+
+
 @app.get("/net")
 def net():
     def run_command(args):
@@ -530,7 +719,7 @@ def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "17",
+        "version": "18",
         "port": port,
         "chromium": _find_chromium(),
         "profile": _profile,
