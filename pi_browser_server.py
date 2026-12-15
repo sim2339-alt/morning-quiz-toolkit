@@ -448,8 +448,11 @@ def _tapo_action(action: str, delay_s: int = 0) -> Dict[str, Any]:
 
 # --- LTE router (UFI-JZ_V3.0.0, http://192.168.42.129) ------------------------
 # :81 (pi-browser-lte) reaches the USB-tethered LTE router; the cgroup mark sends
-# this process's traffic out of the LTE dongle, so the external IP read here is
-# the LTE line's IP. The router admin UI is backed by a plain form-encoded API:
+# this process's traffic out of the LTE dongle. The LTE IP is therefore always
+# probed THROUGH the dongle interface, never through the default route: when the
+# router is down the marked packets fall back to Wi-Fi (main table), and a
+# default-route probe would report the Wi-Fi IP as if the LTE line had recovered.
+# The router admin UI is backed by a plain form-encoded API:
 #   login   POST /api/loginInfo/loginWithPwd2PC?locale=en   account=useradmin&pwd=***
 #   reboot  POST /api/system/fun?locale=en                  type=0
 LTE_ROUTER_URL = os.environ.get("LTE_ROUTER_URL", "http://192.168.42.129").rstrip("/")
@@ -458,7 +461,9 @@ LTE_ROUTER_PASSWORD = os.environ.get("LTE_ROUTER_PASSWORD", "admin")
 LTE_LOGIN_PATH = "/api/loginInfo/loginWithPwd2PC?locale=en"
 LTE_FUN_PATH = "/api/system/fun?locale=en"
 LTE_REBOOT_TYPE = os.environ.get("LTE_REBOOT_TYPE", "0")
+LTE_IFACE = os.environ.get("LTE_IFACE", "").strip()
 IP_PROBE_URL = os.environ.get("IP_PROBE_URL", "https://api.ipify.org")
+LTE_REBOOT_TIMEOUT = int(os.environ.get("LTE_REBOOT_TIMEOUT", "240"))
 _lte_lock = threading.Lock()
 
 
@@ -522,12 +527,13 @@ def _lte_trigger_reboot() -> Dict[str, Any]:
     return out
 
 
-def _external_ip(timeout: float = 4.0):
+def _probe_ip(iface: Optional[str] = None, timeout: float = 5.0):
+    args = ["curl", "-s", "--max-time", str(timeout)]
+    if iface:
+        args += ["--interface", iface]
+    args.append(IP_PROBE_URL)
     try:
-        res = subprocess.run(
-            ["curl", "-s", "--max-time", str(timeout), IP_PROBE_URL],
-            capture_output=True, text=True, timeout=timeout + 3,
-        )
+        res = subprocess.run(args, capture_output=True, text=True, timeout=timeout + 3)
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
     if res.returncode:
@@ -537,6 +543,51 @@ def _external_ip(timeout: float = 4.0):
         return str(ipaddress.IPv4Address(value)), None
     except ValueError:
         return None, value[:120] or "empty response"
+
+
+def _addr_snapshot() -> Dict[str, str]:
+    """interface name -> IPv4 address, for interfaces that are not DOWN."""
+    out: Dict[str, str] = {}
+    try:
+        res = subprocess.run(["ip", "-br", "-4", "addr", "show"], capture_output=True, text=True, timeout=5)
+    except Exception:
+        return out
+    for line in res.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 3 or fields[1] == "DOWN":
+            continue
+        for cidr in fields[2:]:
+            try:
+                out[fields[0]] = str(ipaddress.IPv4Interface(cidr).ip)
+            except ValueError:
+                continue
+    return out
+
+
+def _lte_iface_name(addr: Optional[Dict[str, str]] = None) -> Optional[str]:
+    if LTE_IFACE:
+        return LTE_IFACE
+    addr = addr if addr is not None else _addr_snapshot()
+    for name in addr:
+        if name.startswith(("enx", "usb", "wwp", "wwan", "wws")):
+            return name
+    return None
+
+
+def _lte_state() -> Dict[str, Any]:
+    addr = _addr_snapshot()
+    iface = _lte_iface_name(addr)
+    if not iface:
+        return {"iface": None, "lte_ipv4": None, "external_ip": None, "error": "LTE interface not present", "up": False}
+    ip, err = _probe_ip(iface)
+    ipv4 = addr.get(iface)
+    return {
+        "iface": iface,
+        "lte_ipv4": ipv4,
+        "external_ip": ip,
+        "error": err,
+        "up": bool(ipv4 and ip),
+    }
 
 
 def _lte_router_reachable(timeout: float = 3.0) -> bool:
@@ -552,27 +603,42 @@ def _lte_router_reachable(timeout: float = 3.0) -> bool:
 
 @app.get("/lte/ip")
 def lte_ip():
-    ip, err = _external_ip()
-    return {"ok": ip is not None, "external_ip": ip, "error": err, "port": port, "router_url": LTE_ROUTER_URL}
+    state = _lte_state()
+    default_ip, default_err = _probe_ip()
+    return {
+        "ok": state["up"],
+        "port": port,
+        "router_url": LTE_ROUTER_URL,
+        "lte_iface": state["iface"],
+        "external_ip": state["external_ip"],
+        "lte_ipv4": state["lte_ipv4"],
+        "error": state["error"],
+        "default_route_ip": default_ip,
+        "default_route_ip_error": default_err,
+    }
 
 
 @app.post("/lte/reboot")
 def lte_reboot(req: Optional[LteRebootRequest] = None):
     wait = bool(req.wait) if req is not None else True
-    timeout_sec = int(req.timeout_sec) if req is not None and req.timeout_sec is not None else 90
-    timeout_sec = max(10, min(timeout_sec, 300))
+    timeout_sec = int(req.timeout_sec) if req is not None and req.timeout_sec is not None else LTE_REBOOT_TIMEOUT
+    timeout_sec = max(10, min(timeout_sec, 900))
     dry_run = bool(req.dry_run) if req is not None else False
     if not _lte_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Another LTE reboot is already running")
     try:
         started = time.time()
-        before_ip, before_err = _external_ip()
+        before = _lte_state()
+        default_before, default_before_err = _probe_ip()
         result: Dict[str, Any] = {
             "ok": True,
             "port": port,
             "router_url": LTE_ROUTER_URL,
-            "before_ip": before_ip,
-            "before_ip_error": before_err,
+            "lte_iface": before["iface"],
+            "before_ip": before["external_ip"],
+            "before": before,
+            "before_default_route_ip": default_before,
+            "before_default_route_ip_error": default_before_err,
             "router_reachable_before": _lte_router_reachable(),
             "wait": wait,
             "timeout_sec": timeout_sec,
@@ -591,36 +657,51 @@ def lte_reboot(req: Optional[LteRebootRequest] = None):
             return result
 
         down_sec = None
-        after_ip = None
+        restored_sec = None
+        after: Optional[Dict[str, Any]] = None
+        fallback_ip = None
+        fallback_ip_error = None
         samples: List[Dict[str, Any]] = []
         while time.time() - started < timeout_sec:
-            time.sleep(3)
-            ip, _err = _external_ip()
+            time.sleep(5)
+            state = _lte_state()
             elapsed = round(time.time() - started, 1)
-            if len(samples) < 60:
-                samples.append({"t": elapsed, "ip": ip})
+            if len(samples) < 80:
+                samples.append({"t": elapsed, "iface": state["iface"], "lte_ip": state["external_ip"]})
             if down_sec is None:
-                if ip is None or not _lte_router_reachable(timeout=2.0):
+                if not state["up"]:
                     down_sec = elapsed
+                    fallback_ip, fallback_ip_error = _probe_ip()
+                    samples[-1]["default_ip"] = fallback_ip
                 continue
-            if ip is not None:
-                after_ip = ip
+            if state["up"]:
+                after = state
+                restored_sec = elapsed
                 break
 
         result.update({
-            "after_ip": after_ip,
-            "changed": bool(before_ip and after_ip and before_ip != after_ip),
+            "after_ip": after["external_ip"] if after else None,
+            "after": after,
+            "changed": bool(before["external_ip"] and after and before["external_ip"] != after["external_ip"]),
             "elapsed_sec": round(time.time() - started, 1),
             "down_sec": down_sec,
+            "restored_sec": restored_sec,
+            "recovery_sec": round(restored_sec - down_sec, 1) if (down_sec is not None and restored_sec is not None) else None,
+            "fallback_ip_while_down": fallback_ip,
+            "fallback_ip_while_down_error": fallback_ip_error,
             "router_reachable_after": _lte_router_reachable(),
             "samples": samples,
         })
+        if before["external_ip"] is None:
+            result["ok"] = False
+            result["note"] = "could not read the LTE external IP before rebooting"
+            return result
         if down_sec is None:
             result["ok"] = False
             result["note"] = f"no router drop seen within {timeout_sec}s — the reboot may not have started"
-        elif after_ip is None:
+        elif after is None:
             result["ok"] = False
-            result["note"] = f"router dropped at {down_sec}s but the external IP did not answer within {timeout_sec}s"
+            result["note"] = f"the LTE line dropped at {down_sec}s but did not answer within {timeout_sec}s"
         return result
     finally:
         _lte_lock.release()
@@ -719,7 +800,7 @@ def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "18",
+        "version": "19",
         "port": port,
         "chromium": _find_chromium(),
         "profile": _profile,

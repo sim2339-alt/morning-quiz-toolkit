@@ -40,17 +40,19 @@ bash /tmp/mini-lte-setup.sh
 - 마지막에 `:80`·`:81`의 `/net` `default_external_ip`를 표로 찍어 두 회선이 실제로 다른 IP로 나가는지 확인합니다(같으면 종료코드 1).
 - `pi_browser_server.py` v17: `PI_PORT` 환경변수로 포트 지정, `/net`의 `default_external_ip`, `/health`의 `port` 추가.
 
-### 5. 🔄 LTE 라우터 원격 재부팅·IP 교체 (`pi_browser_server.py` v18)
+### 5. 🔄 LTE 라우터 원격 재부팅·IP 교체 (`pi_browser_server.py` v19)
 - USB 테더링 LTE 라우터(`UFI-JZ_V3.0.0`, `http://192.168.42.129`)를 관리자 API로 원격 재부팅하고, 재부팅 전후의 LTE 외부 IP가 바뀌었는지 확인합니다.
-- `GET /lte/ip` — 이 프로세스가 지금 나가는 외부 IP를 빠르게 돌려줍니다(`:81`은 LTE, `:80`은 Wi-Fi).
+- `GET /lte/ip` — LTE 동글 인터페이스(`enx*`/`usb*`/`wwp*`/`wwan*`, `LTE_IFACE`로 고정 가능)로 직접 나가 본 LTE 외부 IP와, 기본 경로 IP를 함께 돌려줍니다(`:81`은 LTE, `:80`은 Wi-Fi).
 - `POST /lte/reboot` — 본문은 모두 선택값입니다.
 ```bash
 curl -s -X POST http://100.93.245.50:81/lte/reboot -H 'Content-Type: application/json' \
-  -d '{"wait": true, "timeout_sec": 90}'
+  -d '{"wait": true, "timeout_sec": 240}'
 ```
-  - `wait: true`(기본)이면 라우터가 끊겼다가 LTE IP가 다시 응답할 때까지 최대 `timeout_sec`(10~300초, 기본 90) 동안 3초 간격으로 폴링한 뒤 `before_ip`·`after_ip`·`changed`·`trigger_elapsed_sec`·`down_sec`·`elapsed_sec`·`samples`를 반환합니다.
+  - `wait: true`(기본)이면 LTE 인터페이스 IP가 끊기는 것을 먼저 확인한 뒤, 다시 응답할 때까지 5초 간격으로 폴링하고 `before_ip`·`after_ip`·`changed`·`down_sec`·`restored_sec`·`recovery_sec`·`elapsed_sec`·`samples`를 반환합니다. `timeout_sec` 기본 240초(10~900).
+  - **LTE IP는 항상 동글 인터페이스로 직접 재므로, 회선이 끊긴 동안 와이파이로 우회한 IP를 복구로 잘못 판정하지 않습니다**(그 IP는 `fallback_ip_while_down`에 따로 기록).
   - `dry_run: true`는 로그인까지만 하고 재부팅 요청은 보내지 않습니다.
-- 라우터 API: 로그인 `POST /api/loginInfo/loginWithPwd2PC?locale=en`(`account=useradmin&pwd=…`), 재부팅 `POST /api/system/fun?locale=en`(`type=0`). 비밀번호·주소·재부팅 코드는 `LTE_ROUTER_PASSWORD`·`LTE_ROUTER_URL`·`LTE_REBOOT_TYPE` 환경변수로 바꿀 수 있습니다.
+- 라우터 API: 로그인 `POST /api/loginInfo/loginWithPwd2PC?locale=en`(`account=useradmin&pwd=…`), 재부팅 `POST /api/system/fun?locale=en`(`type=0`). 비밀번호·주소·재부팅 코드·인터페이스·기본 대기시간은 `LTE_ROUTER_PASSWORD`·`LTE_ROUTER_URL`·`LTE_REBOOT_TYPE`·`LTE_IFACE`·`LTE_REBOOT_TIMEOUT` 환경변수로 바꿀 수 있습니다.
+- 실측(2026-12-15): 재부팅 명령 후 10.9초에 회선이 끊기고 약 2~4분 뒤 LTE IP가 `223.38.182.26` → `223.38.182.108`로 바뀌어 복구됐습니다. 복구 동안 `:81` 트래픽은 와이파이 IP로 자동 우회합니다.
 
 ---
 
