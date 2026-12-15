@@ -23,6 +23,7 @@ from playwright.sync_api import sync_playwright
 import uvicorn
 
 app = FastAPI(title="sinypi-browser")
+port = int(os.environ.get("PI_PORT") or os.environ.get("PI_BROWSER_PORT") or "80")
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pw")
 _state_cond = threading.Condition()
 _pw = None
@@ -502,6 +503,13 @@ def net():
             "iface": iface, "state": state, "ipv4": ipv4,
             "external_ip": external_ip, "error": error,
         })
+    output, default_error = run_command(["curl", "-s", "--max-time", "4", "https://api.ipify.org"])
+    default_ip = None
+    if not default_error:
+        try:
+            default_ip = str(ipaddress.IPv4Address(output.strip()))
+        except ValueError as exc:
+            default_error = str(exc)
 
     return {
         "ok": True,
@@ -511,6 +519,9 @@ def net():
         "nmcli": nmcli,
         "interfaces": interfaces,
         "external_ip_checked": checked,
+        "port": port,
+        "default_external_ip": default_ip,
+        "default_external_ip_error": default_error,
     }
 
 
@@ -519,7 +530,8 @@ def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "16",
+        "version": "17",
+        "port": port,
         "chromium": _find_chromium(),
         "profile": _profile,
         "busy": busy,
@@ -649,7 +661,7 @@ def update():
         code = r.read()
     Path("/opt/pi-browser/server.py").write_bytes(code)
     threading.Timer(0.5, lambda: os._exit(0)).start()
-    return {"ok": True, "restarting": True}
+    return {"ok": True, "restarting": True, "port": port}
 
 
 def _resolve_upload_paths(values: Any) -> List[Path]:
@@ -881,5 +893,4 @@ def shutdown():
 
 if __name__ == "__main__":
     host = os.environ.get("PI_BROWSER_HOST", "0.0.0.0")
-    port = int(os.environ.get("PI_BROWSER_PORT", "80"))
     uvicorn.run(app, host=host, port=port)
