@@ -76,6 +76,14 @@ curl -s "http://100.93.245.50:80/screenshot?full_page=false&profile=default"
 - `/act` 액션으로도 가능합니다: `{"actions":[{"type":"screenshot","full_page":false}]}` → 결과의 `results[i].image_base64`.
 - `full_page=true`면 전체 페이지, `url=`을 주면 그 주소로 이동한 뒤, `wait_ms=`만큼 기다린 뒤 찍습니다.
 
+### 8. 🛑 월 LTE 하드 한도 자동 차단 (`pi_browser_server.py` v21)
+- 월 LTE 사용량이 `LTE_HARD_LIMIT_GB`(기본 7.8GB)에 도달하면 **:81만** `POST /act`에 HTTP 429와 `{"ok":false,"error":"lte_monthly_limit_reached",…}`를 반환합니다. :80은 차단하지 않습니다.
+- `/health`·`/lte/usage`에서 한도(`hard_limit_gb`), 차단 여부(`hard_limit_blocked`), 자동 해제 시각(`hard_limit_resets_at`, 다음 달 1일 00:00 KST)을 확인합니다.
+```bash
+curl -s http://100.93.245.50:81/lte/usage
+curl -s -o /dev/null -w '%{http_code}' -X POST http://100.93.245.50:81/act -H 'Content-Type: application/json' -d '{"actions":[]}'
+```
+
 ---
 
 ## 💡 오픈소스 기반

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from playwright.sync_api import sync_playwright
 import uvicorn
@@ -629,6 +630,8 @@ LTE_USAGE_PATH = Path(os.environ.get("LTE_USAGE_PATH", "/opt/pi-browser/lte_usag
 LTE_USAGE_FALLBACK_PATH = Path.home() / ".pi-browser" / "lte_usage.json"
 LTE_USAGE_LIMIT_GB = float(os.environ.get("LTE_USAGE_LIMIT_GB", "8"))
 LTE_USAGE_ALERT_GB = float(os.environ.get("LTE_USAGE_ALERT_GB", "7.5"))
+# Only :81 blocks browser actions, resetting at midnight KST each month.
+LTE_HARD_LIMIT_GB = float(os.environ.get("LTE_HARD_LIMIT_GB", "7.8"))
 LTE_USAGE_INTERVAL = max(5, int(os.environ.get("LTE_USAGE_INTERVAL", "30")))
 LTE_USAGE_WRITER_ENV = os.environ.get("LTE_USAGE_WRITER", "").strip().lower()
 KST = timezone(timedelta(hours=9))  # Asia/Seoul has no daylight saving time
@@ -729,11 +732,6 @@ def _usage_sample(write: Optional[bool] = None) -> Dict[str, Any]:
     """Add the traffic seen since the previous sample to the current month."""
     if write is None:
         write = _usage_is_writer()
-    now = _now_kst()
-    month = now.strftime("%Y-%m")
-    stamp = now.isoformat(timespec="seconds")
-    iface = _lte_iface_name()
-    rx, tx, counter_error = _iface_counters(iface)
     with _usage_lock:
         state, _path = _usage_load()
         if not write:
@@ -742,6 +740,11 @@ def _usage_sample(write: Optional[bool] = None) -> Dict[str, Any]:
         if contend:
             return state
         try:
+            now = _now_kst()
+            month = now.strftime("%Y-%m")
+            stamp = now.isoformat(timespec="seconds")
+            iface = _lte_iface_name()
+            rx, tx, counter_error = _iface_counters(iface)
             months = state.get("months") if isinstance(state.get("months"), dict) else {}
             same_month = state.get("month") == month
             acc_rx = int(state.get("rx_bytes") or 0) if same_month else 0
@@ -800,6 +803,32 @@ def _usage_sample(write: Optional[bool] = None) -> Dict[str, Any]:
             _usage_lock_release(handle)
 
 
+def _next_month_start_kst(now: datetime) -> datetime:
+    return now.replace(
+        year=now.year + (now.month == 12), month=now.month % 12 + 1,
+        day=1, hour=0, minute=0, second=0, microsecond=0,
+    )
+
+
+def _hard_limit_status(state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    state = state if state is not None else _usage_load()[0]
+    now = _now_kst()
+    month = now.strftime("%Y-%m")
+    current = state.get("month") == month
+    total_gb = 0.0
+    if current:
+        total_gb = (int(state.get("rx_bytes") or 0) + int(state.get("tx_bytes") or 0)) / (1024 ** 3)
+    applies = port == 81
+    return {
+        "hard_limit_gb": LTE_HARD_LIMIT_GB,
+        "hard_limit_applies": applies,
+        "hard_limit_blocked": applies and current and total_gb + 1e-6 >= LTE_HARD_LIMIT_GB,
+        "hard_limit_total_gb": round(total_gb, 3),
+        "hard_limit_month": month,
+        "hard_limit_resets_at": _next_month_start_kst(now).isoformat(),
+    }
+
+
 def _usage_payload(state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     state = state if state is not None else _usage_load()[0]
     month = state.get("month") or _now_kst().strftime("%Y-%m")
@@ -830,6 +859,7 @@ def _usage_payload(state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         "counter_tx_bytes": live_tx,
         "counter_error": live_error,
         "counter_reset_seen": bool(state.get("counter_reset_seen")),
+        **_hard_limit_status(state),
         "previous_months": state.get("months") or {},
     }
 
@@ -1067,7 +1097,8 @@ def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "20",
+        "version": "21",
+        **_hard_limit_status(),
         "port": port,
         "chromium": _find_chromium(),
         "profile": _profile,
@@ -1377,6 +1408,21 @@ def _run_act(req: ActRequest) -> Dict[str, Any]:
 
 @app.post("/act")
 def act(req: ActRequest):
+    status = _hard_limit_status(_usage_sample())
+    if status["hard_limit_blocked"]:
+        return JSONResponse(status_code=429, content={
+            "ok": False,
+            "error": "lte_monthly_limit_reached",
+            "total_gb": status["hard_limit_total_gb"],
+            "limit_gb": LTE_HARD_LIMIT_GB,
+            "month": status["hard_limit_month"],
+            "resets_at": status["hard_limit_resets_at"],
+            "detail": (
+                f"월 LTE 데이터 {LTE_HARD_LIMIT_GB:g}GB 한도에 도달해 2서버(:81)가 자동 차단되었습니다. "
+                "다음 달 1일 00:00(KST)에 자동 해제됩니다."
+            ),
+        })
+
     wait_limit = max(0, min(req.wait_sec, 60))
     if not req.force and wait_limit > 0:
         deadline = time.time() + wait_limit
