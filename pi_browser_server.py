@@ -2,6 +2,8 @@
 import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import fcntl
 import http.cookiejar
 import importlib
 import importlib.util
@@ -219,6 +221,7 @@ class ActionItem(BaseModel):
     file_path: Optional[str] = None
     files: Optional[Union[str, List[str]]] = None
     cleanup: Optional[bool] = True
+    full_page: Optional[bool] = False
 
 
 class ActRequest(BaseModel):
@@ -253,6 +256,17 @@ class LteRebootRequest(BaseModel):
     wait: bool = True
     timeout_sec: int = 90
     dry_run: bool = False
+
+
+class ScreenshotRequest(BaseModel):
+    profile: str = "default"
+    full_page: bool = False
+    url: Optional[str] = None
+    wait_ms: int = 0
+    force: bool = False
+    wait_sec: int = 20
+    headless: Optional[bool] = None
+    ua_mode: Optional[str] = "mobile"
 
 
 def _tapo_find_config() -> Optional[Path]:
@@ -601,6 +615,244 @@ def _lte_router_reachable(timeout: float = 3.0) -> bool:
         return False
 
 
+# --- month-to-date LTE data usage --------------------------------------------
+# The router's own counter (POST /api/system/getDataUsage) restarts from zero
+# every time the router reboots and keeps no daily/monthly history, so the usage
+# that matters for the monthly allowance is accumulated here from the kernel
+# counters of the LTE interface. Those counters also start over when the dongle
+# re-enumerates (USB replug, mini PC reboot), so every sample is a delta:
+#   cur >= last -> cur - last   (normal growth)
+#   cur <  last -> cur          (counter reset: dongle or PC restart)
+# Only one process writes the file (the :81 LTE server, or LTE_USAGE_WRITER=1),
+# so the :80 server and the :81 server never race; a flock covers the rest.
+LTE_USAGE_PATH = Path(os.environ.get("LTE_USAGE_PATH", "/opt/pi-browser/lte_usage.json"))
+LTE_USAGE_FALLBACK_PATH = Path.home() / ".pi-browser" / "lte_usage.json"
+LTE_USAGE_LIMIT_GB = float(os.environ.get("LTE_USAGE_LIMIT_GB", "8"))
+LTE_USAGE_ALERT_GB = float(os.environ.get("LTE_USAGE_ALERT_GB", "7.5"))
+LTE_USAGE_INTERVAL = max(5, int(os.environ.get("LTE_USAGE_INTERVAL", "30")))
+LTE_USAGE_WRITER_ENV = os.environ.get("LTE_USAGE_WRITER", "").strip().lower()
+KST = timezone(timedelta(hours=9))  # Asia/Seoul has no daylight saving time
+_usage_lock = threading.Lock()
+_usage_thread = None
+
+
+def _now_kst() -> datetime:
+    return datetime.now(KST)
+
+
+def _usage_is_writer() -> bool:
+    """Only the LTE server keeps the totals, so the other port never writes."""
+    if LTE_USAGE_WRITER_ENV in ("1", "true", "yes", "on"):
+        return True
+    if LTE_USAGE_WRITER_ENV in ("0", "false", "no", "off"):
+        return False
+    return port == 81
+
+
+def _iface_counters(iface: Optional[str]):
+    """(rx_bytes, tx_bytes, error) straight from the kernel counters."""
+    if not iface:
+        return None, None, "LTE interface not present"
+    stats = Path("/sys/class/net") / iface / "statistics"
+    try:
+        rx = int((stats / "rx_bytes").read_text().strip())
+        tx = int((stats / "tx_bytes").read_text().strip())
+        return rx, tx, None
+    except Exception as exc:
+        return None, None, f"{type(exc).__name__}: {exc}"
+
+
+def _usage_candidates() -> List[Path]:
+    return [LTE_USAGE_PATH, LTE_USAGE_FALLBACK_PATH]
+
+
+def _usage_load():
+    """(state, path) from the first readable file; ({}, None) when there is none."""
+    for path in _usage_candidates():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            return data, path
+    return {}, None
+
+
+def _usage_save(state: Dict[str, Any]) -> Optional[str]:
+    """Write the totals atomically; returns the error text or None."""
+    error = None
+    for path in _usage_candidates():
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+            return None
+        except Exception as exc:
+            error = f"{path}: {type(exc).__name__}: {exc}"
+    return error or "no writable path"
+
+
+def _usage_lock_acquire():
+    """(handle, contend): contend means another process is writing right now."""
+    lock_path = LTE_USAGE_PATH.with_name(LTE_USAGE_PATH.name + ".lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = lock_path.open("a+")
+    except Exception:
+        return None, False
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        try:
+            handle.close()
+        except Exception:
+            pass
+        return None, True
+    return handle, False
+
+
+def _usage_lock_release(handle) -> None:
+    if handle is None:
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        handle.close()
+    except Exception:
+        pass
+
+
+def _usage_sample(write: Optional[bool] = None) -> Dict[str, Any]:
+    """Add the traffic seen since the previous sample to the current month."""
+    if write is None:
+        write = _usage_is_writer()
+    now = _now_kst()
+    month = now.strftime("%Y-%m")
+    stamp = now.isoformat(timespec="seconds")
+    iface = _lte_iface_name()
+    rx, tx, counter_error = _iface_counters(iface)
+    with _usage_lock:
+        state, _path = _usage_load()
+        if not write:
+            return state
+        handle, contend = _usage_lock_acquire()
+        if contend:
+            return state
+        try:
+            months = state.get("months") if isinstance(state.get("months"), dict) else {}
+            same_month = state.get("month") == month
+            acc_rx = int(state.get("rx_bytes") or 0) if same_month else 0
+            acc_tx = int(state.get("tx_bytes") or 0) if same_month else 0
+            last_rx = state.get("last_rx")
+            last_tx = state.get("last_tx")
+            delta_rx = delta_tx = 0
+            counter_reset = False
+            baseline = state.get("baseline")
+            if rx is not None and tx is not None:
+                if isinstance(last_rx, int) and isinstance(last_tx, int):
+                    if rx >= last_rx:
+                        delta_rx = rx - last_rx
+                    else:
+                        delta_rx = rx
+                        counter_reset = True
+                    if tx >= last_tx:
+                        delta_tx = tx - last_tx
+                    else:
+                        delta_tx = tx
+                        counter_reset = True
+                else:
+                    # No baseline yet: the counter is assumed to have started this
+                    # month (boot / first install), so it is counted as it is.
+                    delta_rx, delta_tx = rx, tx
+                    baseline = "counter-start"
+                acc_rx += delta_rx
+                acc_tx += delta_tx
+            new_state: Dict[str, Any] = {
+                "month": month,
+                "iface": iface or state.get("iface"),
+                "rx_bytes": acc_rx,
+                "tx_bytes": acc_tx,
+                "last_rx": rx if rx is not None else last_rx,
+                "last_tx": tx if tx is not None else last_tx,
+                "updated_at": stamp,
+                "month_started_at": state.get("month_started_at") if same_month else stamp,
+                "counter_reset_seen": bool(counter_reset or state.get("counter_reset_seen")),
+                "counter_error": counter_error,
+                "baseline": baseline,
+                "port": port,
+                "months": dict(months),
+            }
+            if not same_month and state.get("month"):
+                months[str(state["month"])] = {
+                    "rx_bytes": int(state.get("rx_bytes") or 0),
+                    "tx_bytes": int(state.get("tx_bytes") or 0),
+                    "updated_at": state.get("updated_at"),
+                }
+                new_state["months"] = dict(list(months.items())[-24:])
+            error = _usage_save(new_state)
+            if error:
+                new_state["save_error"] = error
+            return new_state
+        finally:
+            _usage_lock_release(handle)
+
+
+def _usage_payload(state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    state = state if state is not None else _usage_load()[0]
+    month = state.get("month") or _now_kst().strftime("%Y-%m")
+    rx = int(state.get("rx_bytes") or 0)
+    tx = int(state.get("tx_bytes") or 0)
+    total = rx + tx
+    alert_bytes = int(round(LTE_USAGE_ALERT_GB * (1024 ** 3)))
+    iface = state.get("iface")
+    live_rx, live_tx, live_error = _iface_counters(_lte_iface_name() or iface)
+    return {
+        "ok": True,
+        "month": month,
+        "iface": iface,
+        "rx_bytes": rx,
+        "tx_bytes": tx,
+        "total_bytes": total,
+        "total_mb": round(total / (1024 * 1024), 1),
+        "total_gb": round(total / (1024 ** 3), 3),
+        "limit_gb": LTE_USAGE_LIMIT_GB,
+        "alert_gb": LTE_USAGE_ALERT_GB,
+        "alert_reached": total >= alert_bytes,
+        "updated_at": state.get("updated_at"),
+        "port": port,
+        "writer": _usage_is_writer(),
+        "sample_interval_sec": LTE_USAGE_INTERVAL,
+        "month_started_at": state.get("month_started_at"),
+        "counter_rx_bytes": live_rx,
+        "counter_tx_bytes": live_tx,
+        "counter_error": live_error,
+        "counter_reset_seen": bool(state.get("counter_reset_seen")),
+        "previous_months": state.get("months") or {},
+    }
+
+
+def _usage_loop() -> None:
+    while True:
+        try:
+            _usage_sample()
+        except Exception:
+            pass
+        time.sleep(LTE_USAGE_INTERVAL)
+
+
+def _start_usage_thread() -> None:
+    global _usage_thread
+    if not _usage_is_writer():
+        return
+    if _usage_thread is not None and _usage_thread.is_alive():
+        return
+    _usage_thread = threading.Thread(target=_usage_loop, name="lte-usage", daemon=True)
+    _usage_thread.start()
+
+
 @app.get("/lte/ip")
 def lte_ip():
     state = _lte_state()
@@ -650,6 +902,11 @@ def lte_reboot(req: Optional[LteRebootRequest] = None):
             result["note"] = "dry_run: logged in only, no reboot request sent"
             return result
 
+        # Sample before the line drops so the traffic of the last interval is not lost.
+        try:
+            _usage_sample()
+        except Exception:
+            pass
         trigger_started = time.time()
         result["trigger"] = _lte_trigger_reboot()
         result["trigger_elapsed_sec"] = round(time.time() - trigger_started, 1)
@@ -707,6 +964,11 @@ def lte_reboot(req: Optional[LteRebootRequest] = None):
         _lte_lock.release()
 
 
+@app.get("/lte/usage")
+def lte_usage():
+    return _usage_payload(_usage_sample())
+
+
 @app.get("/net")
 def net():
     def run_command(args):
@@ -720,6 +982,8 @@ def net():
 
     addr, addr_error = run_command(["ip", "-br", "addr"])
     route, route_error = run_command(["ip", "route"])
+    lte_table = os.environ.get("LTE_TABLE", "102")
+    table_out, table_error = run_command(["ip", "route", "show", "table", lte_table])
     nmcli = {"available": False, "output": "", "error": None}
     try:
         nmcli["available"] = bool(shutil.which("nmcli"))
@@ -786,6 +1050,9 @@ def net():
         "ip_addr": addr or addr_error or "",
         "ip_route": route or route_error or "",
         "default_routes": [line for line in route.splitlines() if line.startswith("default ")],
+        "lte_table": lte_table,
+        "lte_table_routes": table_out.splitlines() if table_out else [],
+        "lte_table_error": table_error,
         "nmcli": nmcli,
         "interfaces": interfaces,
         "external_ip_checked": checked,
@@ -800,7 +1067,7 @@ def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "19",
+        "version": "20",
         "port": port,
         "chromium": _find_chromium(),
         "profile": _profile,
@@ -1010,7 +1277,16 @@ def _run_act(req: ActRequest) -> Dict[str, Any]:
                 results.append({"type": t, "closed_url": closed_url, "active_url": page.url})
                 continue
             root = page.frame_locator(a.frame) if a.frame else page
-            if t == "goto" and a.url:
+            if t == "screenshot":
+                shot = page.screenshot(full_page=bool(a.full_page), timeout=30000)
+                results.append({
+                    "type": t,
+                    "full_page": bool(a.full_page),
+                    "url": page.url,
+                    "bytes": len(shot),
+                    "image_base64": base64.b64encode(shot).decode("ascii"),
+                })
+            elif t == "goto" and a.url:
                 page.goto(a.url, wait_until="domcontentloaded", timeout=45000)
                 results.append({"type": t, "url": page.url})
             elif t == "wait":
@@ -1122,6 +1398,66 @@ def act(req: ActRequest):
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}")
 
 
+def _run_screenshot(req: ScreenshotRequest) -> Dict[str, Any]:
+    global _last_used
+    page = _ensure_page(req.profile, force=req.force, headless=req.headless, ua_mode=req.ua_mode)
+    if req.url:
+        page.goto(req.url, wait_until="domcontentloaded", timeout=45000)
+    if req.wait_ms:
+        page.wait_for_timeout(max(0, min(int(req.wait_ms), 60000)))
+    shot = page.screenshot(full_page=bool(req.full_page), timeout=30000)
+    _last_used = time.time()
+    try:
+        title = page.title()
+    except Exception:
+        title = None
+    return {
+        "ok": True,
+        "port": port,
+        "profile": req.profile,
+        "full_page": bool(req.full_page),
+        "url": page.url,
+        "title": title,
+        "bytes": len(shot),
+        "captured_at": _now_kst().isoformat(timespec="seconds"),
+        "image_base64": base64.b64encode(shot).decode("ascii"),
+    }
+
+
+@app.get("/screenshot")
+def screenshot(
+    full_page: bool = False,
+    profile: str = "default",
+    url: Optional[str] = None,
+    wait_ms: int = 0,
+    force: bool = False,
+    wait_sec: int = 20,
+):
+    """현재 브라우저 화면을 PNG(base64)로 돌려준다(화면 확인용)."""
+    wait_limit = max(0, min(wait_sec, 60))
+    if not force and wait_limit > 0:
+        deadline = time.time() + wait_limit
+        with _state_cond:
+            while (
+                _ctx is not None
+                and _profile != profile
+                and (time.time() - _last_used) < BUSY_TTL_SEC
+            ):
+                rem = deadline - time.time()
+                if rem <= 0:
+                    break
+                _state_cond.wait(timeout=min(rem, 1.0))
+    req = ScreenshotRequest(
+        profile=profile, full_page=full_page, url=url, wait_ms=wait_ms, force=force, wait_sec=wait_sec
+    )
+    try:
+        return _executor.submit(_run_screenshot, req).result(timeout=120)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}")
+
+
 def _run_close() -> Dict[str, Any]:
     global _ctx, _page, _last_used
     if _ctx is not None:
@@ -1163,4 +1499,5 @@ def shutdown():
 
 if __name__ == "__main__":
     host = os.environ.get("PI_BROWSER_HOST", "0.0.0.0")
+    _start_usage_thread()
     uvicorn.run(app, host=host, port=port)

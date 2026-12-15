@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # sinymini 기본 회선과 LTE 전용 브라우저 설정
 #   · :80 서버 → Wi-Fi, :81 서버 → USB 테더링(SKT LTE)
+#   · LTE가 끊기면 :81은 와이파이로 새지 않고 차단된다(fail-closed, table 102 blackhole)
 # 실행법 (sudo 비밀번호를 물을 수 있습니다)
-# curl -fsSL "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/mini-lte-setup.sh?v=2" -o /tmp/mini-lte-setup.sh
+# curl -fsSL "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/mini-lte-setup.sh?v=3" -o /tmp/mini-lte-setup.sh
 # bash /tmp/mini-lte-setup.sh
 set -euo pipefail
 export LC_ALL=C
@@ -13,6 +14,10 @@ WIFI_METRIC="${WIFI_METRIC:-50}"
 LTE_METRIC="${LTE_METRIC:-600}"
 LTE_TABLE="${LTE_TABLE:-102}"
 LTE_MARK="${LTE_MARK:-0x102}"
+# fail-closed: 회선이 끊겨도 테이블 102가 와이파이(main) 기본 경로로 새지 않게 막는 경로.
+LTE_BH_METRIC="${LTE_BH_METRIC:-9999}"
+# LTE가 살아 있을 때만 그 위에 올리는 우선순위 높은(낮은 metric) 기본 경로.
+LTE_LIVE_METRIC="${LTE_LIVE_METRIC:-100}"
 MARK_PRIO="${MARK_PRIO:-200}"
 LTE_OVERRIDE="${LTE_IFACE:-}"
 step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
@@ -179,7 +184,7 @@ EOF
 SUDO systemctl daemon-reload
 SUDO systemctl enable --now pi-browser-lte || warn "pi-browser-lte 시작 실패 — journalctl -u pi-browser-lte 로 확인하세요."
 
-step "5/9 LTE 라우팅 테이블 적용"
+step "5/9 LTE 라우팅 테이블 적용 (fail-closed)"
 ROUTE=/usr/local/sbin/pi-lte-route.sh
 MARK=/usr/local/sbin/pi-lte-mark.sh
 SUDO mkdir -p /usr/local/sbin
@@ -187,27 +192,49 @@ TMPHELPER="$(mktemp)"
 helper_header() {
   printf '#!/usr/bin/env bash\nset -euo pipefail\nexport LC_ALL=C\n'
   printf 'IP=%q\nNM=%q\nLTE_TABLE=%q\nLTE_OVERRIDE=%q\n' "$IP" "$NM" "$LTE_TABLE" "$LTE_OVERRIDE"
+  printf 'LTE_BH_METRIC=%q\nLTE_LIVE_METRIC=%q\n' "$LTE_BH_METRIC" "$LTE_LIVE_METRIC"
 }
 {
   helper_header
   declare -f detect_iface address gateway
   cat <<'SCRIPT'
+# fail-closed: 테이블 102는 항상 blackhole 기본 경로를 유지한다. LTE가 살아 있을
+# 때만 그보다 낮은 metric의 기본 경로를 올리므로, 회선이 끊기면(장치 down → 그
+# 경로를 커널이 지움) 마킹된 :81 트래픽은 main(와이파이)로 새지 않고 여기서 막힌다.
+# blackhole은 'add'(없을 때만) 로 넣어, 아래 unicast 기본 경로와 서로 덮어쓰지 않게 한다.
+if ! "$IP" route show table "$LTE_TABLE" | grep -q '^blackhole default'; then
+  "$IP" route add blackhole default metric "$LTE_BH_METRIC" table "$LTE_TABLE"
+fi
 dev="$(detect_iface lte "$LTE_OVERRIDE")"
 if [ -z "$dev" ]; then
-  "$IP" route del default table "$LTE_TABLE" 2>/dev/null || true
+  echo "LTE 장치가 없습니다 — table $LTE_TABLE 은 blackhole(fail-closed)만 유지합니다." >&2
   exit 0
 fi
 cidr="$(address "$dev")"
 gw="$(gateway "$dev")"
-[ -n "$cidr" ] && [ -n "$gw" ] || exit 1
+if [ -z "$cidr" ] || [ -z "$gw" ]; then
+  echo "$dev 주소·게이트웨이를 읽지 못했습니다 — table $LTE_TABLE 은 blackhole(fail-closed)만 유지합니다." >&2
+  exit 0
+fi
 src="${cidr%/*}"
 # IPv4 주소와 프리픽스에서 네트워크 주소를 계산한다.
 IFS=. read -r a b c d <<<"$src"
 prefix="${cidr#*/}"
 net=$(( ((a<<24) | (b<<16) | (c<<8) | d) & (0xffffffff << (32-prefix)) ))
 printf -v subnet '%d.%d.%d.%d/%d' "$((net>>24))" "$((net>>16 & 255))" "$((net>>8 & 255))" "$((net & 255))" "$prefix"
+# 게이트웨이가 바뀌었을 수 있으니 지난 기본 경로(blackhole 제외)를 지우고 다시 올린다.
+# 지우는 동안에도 위 blackhole이 남아 그 사이 트래픽이 와이파이로 새지 않는다.
+"$IP" route show table "$LTE_TABLE" | while IFS= read -r line; do
+  case "$line" in
+    default\ blackhole*) ;;
+    default*)
+      # shellcheck disable=SC2086
+      "$IP" route del $line table "$LTE_TABLE" 2>/dev/null || true ;;
+  esac
+done
 "$IP" route replace "$subnet" dev "$dev" src "$src" table "$LTE_TABLE"
-"$IP" route replace default via "$gw" dev "$dev" src "$src" table "$LTE_TABLE"
+# 위에서 기본 경로를 모두 지웠으므로 add로 넣는다(blackhole은 건드리지 않는다).
+"$IP" route add default via "$gw" dev "$dev" src "$src" metric "$LTE_LIVE_METRIC" table "$LTE_TABLE"
 SCRIPT
 } > "$TMPHELPER"
 SUDO install -o root -g root -m 0755 "$TMPHELPER" "$ROUTE"
@@ -373,6 +400,7 @@ SUDO mkdir -p /etc/NetworkManager/dispatcher.d
 {
   printf '#! /bin/sh\nset -eu\n'
   printf 'table=%s\n' "$LTE_TABLE"
+  printf 'bh=%s\n' "$LTE_BH_METRIC"
   printf "override='%s'\n" "$LTE_OVERRIDE"
   cat <<'SCRIPT'
 iface="${1:-}"
@@ -386,7 +414,10 @@ case "$action" in
   up|dhcp4-change|reapply)
     /usr/local/sbin/pi-lte-route.sh >/dev/null 2>&1 || /usr/bin/logger -t pi-lte "$iface 경로 갱신 실패" || true ;;
   down)
-    /usr/sbin/ip route del default table "$table" 2>/dev/null || true ;;
+    # 장치 경로는 커널이 지우므로, 끊긴 뒤에도 테이블이 와이파이로 새지 않도록
+    # blackhole(fail-closed)이 남아 있는지 다시 확인한다(여러 번 실행해도 같은 결과).
+    /usr/sbin/ip route replace blackhole default metric "$bh" table "$table" 2>/dev/null \
+      || /usr/bin/logger -t pi-lte "$iface 끊김 — blackhole 유지 실패" || true ;;
 esac
 exit 0
 SCRIPT
@@ -432,6 +463,11 @@ lte_ip="$(external_ip "$lte_host" "$LTE_PORT" || true)"
 "$IP" -4 route show default
 "$IP" rule show
 "$IP" route show table "$LTE_TABLE" || true
+if "$IP" route show table "$LTE_TABLE" 2>/dev/null | grep -q '^blackhole default'; then
+  info "fail-closed 확인: table $LTE_TABLE 에 blackhole 기본 경로 유지 — 끊기면 :$LTE_PORT 는 차단됩니다."
+else
+  warn "table $LTE_TABLE 에 blackhole 기본 경로가 없습니다 — fail-closed가 아닙니다. /usr/local/sbin/pi-lte-route.sh 를 확인하세요."
+fi
 mode="$(SUDO cat /run/pi-lte-mark.mode 2>/dev/null || true)"
 if [ "$mode" = iptables ]; then
   SUDO "$(find_bin iptables 2>/dev/null || true)" -t mangle -S PI_LTE 2>/dev/null || true

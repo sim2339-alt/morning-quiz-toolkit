@@ -33,8 +33,9 @@ bash /tmp/mini-setup.sh
 ### 4. 🔀 1·2서버 회선 분리 (`mini-lte-setup.sh`)
 - `sinymini`의 브라우저 서버 두 개를 **다른 인터넷 회선**에 묶습니다. **`:80`은 Wi-Fi(`wlp3s0`, metric 50)**, **`:81`은 USB 테더링(`enx*`/`usb*`, SKT LTE, metric 600)**.
 - `pi-browser-lte.service`(:81) 등록 + cgroupv2·nftables 마킹(`0x102`) + `ip rule`(사설망·Tailscale은 항상 `main`, 마킹 패킷은 테이블 `102`) + NetworkManager dispatcher(테더링 재연결 시 자동 갱신)를 한 번에 설정합니다. 마킹된 `:81` 패킷은 나갈 때 LTE 인터페이스 주소로 SNAT(`nft` postrouting masquerade)해, 와이파이 기준으로 골라진 출발지 IP 때문에 테더링 게이트웨이가 응답을 못 돌려주는 문제(`curl exited 28`)를 막습니다.
+- **fail-closed**: 테이블 `102`에는 항상 `blackhole default metric 9999`를 유지하고, LTE가 살아 있을 때만 `default via <gw> dev <lte> metric 100`을 그 위에 올립니다. 회선이 끊겨 장치 경로가 사라져도 blackhole이 남아 **`:81` 트래픽이 와이파이(`main`)로 새지 않고 즉시 차단**됩니다. `127/8`·`100.64/10`(Tailscale)·`10/8`·`172.16/12`·`192.168/16`은 `ip rule … lookup main suppress_prefixlength 0`로 예외 처리해, LTE가 끊겨도 `:81` API 제어·로컬 응답은 그대로 동작합니다(`mini-lte-setup.sh`의 5·8·9단계).
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/mini-lte-setup.sh?v=2" -o /tmp/mini-lte-setup.sh
+curl -fsSL "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/mini-lte-setup.sh?v=3" -o /tmp/mini-lte-setup.sh
 bash /tmp/mini-lte-setup.sh
 ```
 - 마지막에 `:80`·`:81`의 `/net` `default_external_ip`를 표로 찍어 두 회선이 실제로 다른 IP로 나가는지 확인합니다(같으면 종료코드 1).
@@ -52,7 +53,28 @@ curl -s -X POST http://100.93.245.50:81/lte/reboot -H 'Content-Type: application
   - **LTE IP는 항상 동글 인터페이스로 직접 재므로, 회선이 끊긴 동안 와이파이로 우회한 IP를 복구로 잘못 판정하지 않습니다**(그 IP는 `fallback_ip_while_down`에 따로 기록).
   - `dry_run: true`는 로그인까지만 하고 재부팅 요청은 보내지 않습니다.
 - 라우터 API: 로그인 `POST /api/loginInfo/loginWithPwd2PC?locale=en`(`account=useradmin&pwd=…`), 재부팅 `POST /api/system/fun?locale=en`(`type=0`). 비밀번호·주소·재부팅 코드·인터페이스·기본 대기시간은 `LTE_ROUTER_PASSWORD`·`LTE_ROUTER_URL`·`LTE_REBOOT_TYPE`·`LTE_IFACE`·`LTE_REBOOT_TIMEOUT` 환경변수로 바꿀 수 있습니다.
-- 실측(2026-12-15): 재부팅 명령 후 10.9초에 회선이 끊기고 약 2~4분 뒤 LTE IP가 `223.38.182.26` → `223.38.182.108`로 바뀌어 복구됐습니다. 복구 동안 `:81` 트래픽은 와이파이 IP로 자동 우회합니다.
+- 실측(2026-12-15): 재부팅 명령 후 10.9초에 회선이 끊기고 약 2~4분 뒤 LTE IP가 `223.38.182.26` → `223.38.182.108`로 바뀌어 복구됐습니다. `mini-lte-setup.sh`를 적용한 뒤에는 복구 동안 `:81`이 와이파이로 우회하지 않고 **차단(fail-closed)**되며, 우회한 와이파이 IP는 `fallback_ip_while_down`에만 기록됩니다.
+
+### 6. 📊 월별 LTE 데이터 사용량 (`GET /lte/usage`, `pi_browser_server.py` v20)
+- 라우터의 `getDataUsage`는 재부팅마다 0으로 초기화되고 일별·월별 이력이 없어, **LTE 인터페이스의 커널 카운터**(`/sys/class/net/<iface>/statistics/rx_bytes`·`tx_bytes`)로 **매월 1일(KST) 리셋되는 월 누적 사용량**을 디스크(`/opt/pi-browser/lte_usage.json`, 쓰기 불가 시 `~/.pi-browser/lte_usage.json`)에 쌓습니다.
+- 동글 재연결·미니 PC 재부팅으로 카운터가 0이 되거나 줄어들 수 있어, 직전 샘플과 비교해 `cur >= last`면 `cur-last`, `cur < last`면 `cur`를 더하는 **델타 누적** 방식입니다. 30초 간격 백그라운드 스레드 + `GET /lte/usage` 호출 시 + `POST /lte/reboot` 직전에 샘플링합니다.
+- 쓰기는 **한 프로세스만**(`:81` 또는 `LTE_USAGE_WRITER=1`)이 하며 `flock`으로 한 번 더 막습니다. `LTE_USAGE_PATH`·`LTE_USAGE_LIMIT_GB`(8)·`LTE_USAGE_ALERT_GB`(7.5)·`LTE_USAGE_INTERVAL`(30) 환경변수로 조정합니다.
+```bash
+curl -s http://100.93.245.50:81/lte/usage
+# {"ok":true,"month":"2026-12","iface":"enx025002326664","rx_bytes":…,"tx_bytes":…,
+#  "total_bytes":…,"total_mb":…,"total_gb":…,"limit_gb":8.0,"alert_gb":7.5,
+#  "alert_reached":false,"updated_at":"2026-12-15T11:0x:xx+09:00", …}
+```
+- `/net`에 `lte_table`·`lte_table_routes`(테이블 102 내용)를 추가해 fail-closed(blackhole) 여부를 원격에서 확인할 수 있습니다.
+
+### 7. 📸 화면 확인용 스크린샷 (`GET /screenshot`, `/act`의 `screenshot`)
+- 현재 열려 있는 브라우저 화면을 **PNG base64**로 돌려줍니다(사용자가 화면 확인을 요청했을 때만 사용, 평소 응모 루틴에서는 캡처하지 않습니다).
+```bash
+curl -s "http://100.93.245.50:80/screenshot?full_page=false&profile=default"
+# {"ok":true,"url":"…","bytes":…,"image_base64":"iVBORw0…"}
+```
+- `/act` 액션으로도 가능합니다: `{"actions":[{"type":"screenshot","full_page":false}]}` → 결과의 `results[i].image_base64`.
+- `full_page=true`면 전체 페이지, `url=`을 주면 그 주소로 이동한 뒤, `wait_ms=`만큼 기다린 뒤 찍습니다.
 
 ---
 
