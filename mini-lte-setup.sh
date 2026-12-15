@@ -295,11 +295,14 @@ ip_rule_replace() {
     n=$((n+1))
     [ "$n" -ge 8 ] && break
   done
-  "$IP" rule add "$@" prio "$prio"
+  "$IP" rule add prio "$prio" "$@"
 }
 prio=100
 for cidr in "${bypass[@]}"; do
-  ip_rule_replace "$prio" to "$cidr" lookup main
+  # main 테이블을 먼저 보되 기본 경로(prefix 0)는 건너뛴다.
+  # 직접 연결된 LAN 경로는 그대로 쓰고, 그 밖의 사설·Tailscale 대역은
+  # tailscale 규칙(5210·5211 → 테이블 52)으로 넘겨 피어 통신을 깨뜨리지 않는다.
+  ip_rule_replace "$prio" to "$cidr" lookup main suppress_prefixlength 0
   prio=$((prio+1))
 done
 ip_rule_replace "$MARK_PRIO" fwmark "$LTE_MARK" lookup "$LTE_TABLE"
