@@ -2,7 +2,7 @@
 # sinymini 기본 회선과 LTE 전용 브라우저 설정
 #   · :80 서버 → Wi-Fi, :81 서버 → USB 테더링(SKT LTE)
 # 실행법 (sudo 비밀번호를 물을 수 있습니다)
-# curl -fsSL "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/mini-lte-setup.sh?v=1" -o /tmp/mini-lte-setup.sh
+# curl -fsSL "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/mini-lte-setup.sh?v=2" -o /tmp/mini-lte-setup.sh
 # bash /tmp/mini-lte-setup.sh
 set -euo pipefail
 export LC_ALL=C
@@ -215,7 +215,26 @@ SUDO "$ROUTE" || warn "LTE 라우팅 테이블($LTE_TABLE) 적용 실패 — USB
 
 step "6/9 LTE 서비스의 패킷 마킹 설정"
 SUDO sysctl -w net.ipv4.conf.all.src_valid_mark=1
-echo 'net.ipv4.conf.all.src_valid_mark=1' | SUDO tee /etc/sysctl.d/99-pi-lte.conf >/dev/null
+# 출발지 IP가 main 테이블(와이파이) 기준으로 정해진 뒤 fwmark로 LTE로 보내므로,
+# LTE로 돌아오는 응답의 역방향 경로가 main 기본 경로와 달라진다. rp_filter가
+# strict(1)면 그 응답이 버려지므로 loose(2)로 맞춘다(이미 loose면 손대지 않는다).
+rp_state="$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo 0)"
+if [ -n "${LTE_IFACE:-}" ]; then
+  rp_state="$rp_state $(cat "/proc/sys/net/ipv4/conf/$LTE_IFACE/rp_filter" 2>/dev/null || echo 0)"
+fi
+case " $rp_state " in *" 1 "*) rp_loose=1 ;; *) rp_loose=0 ;; esac
+if [ "$rp_loose" = 1 ]; then
+  SUDO sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null
+  if [ -n "${LTE_IFACE:-}" ]; then SUDO sysctl -w "net.ipv4.conf.$LTE_IFACE.rp_filter=2" >/dev/null; fi
+  warn "rp_filter가 strict(1)이라 loose(2)로 조정했습니다(LTE 응답 수신용)."
+fi
+{
+  echo 'net.ipv4.conf.all.src_valid_mark=1'
+  if [ "$rp_loose" = 1 ]; then
+    echo 'net.ipv4.conf.all.rp_filter=2'
+    if [ -n "${LTE_IFACE:-}" ]; then echo "net.ipv4.conf.$LTE_IFACE.rp_filter=2"; fi
+  fi
+} | SUDO tee /etc/sysctl.d/99-pi-lte.conf >/dev/null
 {
   helper_header
   declare -f find_bin warn
@@ -256,6 +275,13 @@ table ip pi_lte {
     socket cgroupv2 level 2 "system.slice/pi-browser-lte.service" meta mark set $LTE_MARK
     counter
   }
+  # 마킹된 패킷은 main 테이블에서 고른 와이파이 출발지 IP를 단 채 LTE로 나간다.
+  # 그대로 보내면 테더링 게이트웨이가 응답을 돌려주지 못해 curl timeout(28)이
+  # 나므로, 나갈 때 LTE 인터페이스 주소로 SNAT해 응답을 받는다.
+  chain post {
+    type nat hook postrouting priority srcnat; policy accept;
+    meta mark $LTE_MARK masquerade
+  }
 }
 EOF
 }
@@ -269,12 +295,20 @@ iptables_mark() {
   done
   "$IPT" -t mangle -A PI_LTE -m cgroup --path system.slice/pi-browser-lte.service -j MARK --set-mark "$LTE_MARK" || return 1
   "$IPT" -t mangle -C OUTPUT -j PI_LTE 2>/dev/null || "$IPT" -t mangle -I OUTPUT 1 -j PI_LTE
+  # nft 경로와 같은 이유로, 마킹된 패킷의 출발지를 LTE 인터페이스 주소로 SNAT한다.
+  "$IPT" -t nat -D POSTROUTING -j PI_LTE_NAT 2>/dev/null || true
+  "$IPT" -t nat -F PI_LTE_NAT 2>/dev/null || "$IPT" -t nat -N PI_LTE_NAT || return 1
+  "$IPT" -t nat -A PI_LTE_NAT -m mark --mark "$LTE_MARK" -j MASQUERADE || return 1
+  "$IPT" -t nat -C POSTROUTING -j PI_LTE_NAT 2>/dev/null || "$IPT" -t nat -I POSTROUTING 1 -j PI_LTE_NAT
 }
 if nft_mark; then
   if [ -n "$IPT" ]; then
     "$IPT" -t mangle -D OUTPUT -j PI_LTE 2>/dev/null || true
     "$IPT" -t mangle -F PI_LTE 2>/dev/null || true
     "$IPT" -t mangle -X PI_LTE 2>/dev/null || true
+    "$IPT" -t nat -D POSTROUTING -j PI_LTE_NAT 2>/dev/null || true
+    "$IPT" -t nat -F PI_LTE_NAT 2>/dev/null || true
+    "$IPT" -t nat -X PI_LTE_NAT 2>/dev/null || true
   fi
   mode=nft
 else
@@ -416,5 +450,6 @@ if [ "$mode" = failed ]; then warn "마킹 실패로 :$LTE_PORT 서버도 Wi-Fi�
 if [ -n "$wifi_ip" ] && [ -n "$lte_ip" ] && [ "$wifi_ip" != "$lte_ip" ]; then exit 0; fi
 warn "출구 IP가 같거나 조회되지 않았습니다. 다음 명령으로 점검하세요."
 info "nft list table ip pi_lte / ip rule / ip route show table $LTE_TABLE"
+info "nft list chain ip pi_lte post   (마킹 패킷 SNAT 규칙이 있는지 확인)"
 info "systemctl status pi-browser pi-browser-lte pi-lte-mark"
 exit 1

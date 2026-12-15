@@ -32,9 +32,9 @@ bash /tmp/mini-setup.sh
 
 ### 4. 🔀 1·2서버 회선 분리 (`mini-lte-setup.sh`)
 - `sinymini`의 브라우저 서버 두 개를 **다른 인터넷 회선**에 묶습니다. **`:80`은 Wi-Fi(`wlp3s0`, metric 50)**, **`:81`은 USB 테더링(`enx*`/`usb*`, SKT LTE, metric 600)**.
-- `pi-browser-lte.service`(:81) 등록 + cgroupv2·nftables 마킹(`0x102`) + `ip rule`(사설망·Tailscale은 항상 `main`, 마킹 패킷은 테이블 `102`) + NetworkManager dispatcher(테더링 재연결 시 자동 갱신)를 한 번에 설정합니다.
+- `pi-browser-lte.service`(:81) 등록 + cgroupv2·nftables 마킹(`0x102`) + `ip rule`(사설망·Tailscale은 항상 `main`, 마킹 패킷은 테이블 `102`) + NetworkManager dispatcher(테더링 재연결 시 자동 갱신)를 한 번에 설정합니다. 마킹된 `:81` 패킷은 나갈 때 LTE 인터페이스 주소로 SNAT(`nft` postrouting masquerade)해, 와이파이 기준으로 골라진 출발지 IP 때문에 테더링 게이트웨이가 응답을 못 돌려주는 문제(`curl exited 28`)를 막습니다.
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/mini-lte-setup.sh?v=1" -o /tmp/mini-lte-setup.sh
+curl -fsSL "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/mini-lte-setup.sh?v=2" -o /tmp/mini-lte-setup.sh
 bash /tmp/mini-lte-setup.sh
 ```
 - 마지막에 `:80`·`:81`의 `/net` `default_external_ip`를 표로 찍어 두 회선이 실제로 다른 IP로 나가는지 확인합니다(같으면 종료코드 1).
