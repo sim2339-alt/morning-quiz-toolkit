@@ -197,24 +197,83 @@ def _mobile_headers() -> Dict[str, str]:
     }
 
 
+def _windows_init_script() -> str:
+    return """
+(() => {
+    function setProperty(obj, prop, value) {
+        try {
+            Object.defineProperty(obj, prop, {get: () => value, configurable: true});
+        } catch {}
+    }
+
+    setProperty(navigator, 'webdriver', undefined);
+    setProperty(navigator, 'platform', 'Win32');
+
+    const brands = [
+        {brand: 'Google Chrome', version: '131'},
+        {brand: 'Chromium', version: '131'},
+        {brand: 'Not_A Brand', version: '24'}
+    ];
+    const basic = {brands, mobile: false, platform: 'Windows'};
+    setProperty(navigator, 'userAgentData', {
+        ...basic,
+        async getHighEntropyValues(hints) {
+            return {
+                ...basic,
+                architecture: 'x86',
+                bitness: '64',
+                fullVersionList: [
+                    {brand: 'Google Chrome', version: '131.0.6778.135'},
+                    {brand: 'Chromium', version: '131.0.6778.135'},
+                    {brand: 'Not_A Brand', version: '24.0.0.0'}
+                ],
+                model: '',
+                platformVersion: '15.0.0',
+                uaFullVersion: '131.0.6778.135',
+                wow64: false,
+                formFactors: ['Desktop']
+            };
+        },
+        toJSON() {
+            return {...basic};
+        }
+    });
+})();
+"""
+
+
+def _windows_headers() -> Dict[str, str]:
+    return {
+        "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+        "Sec-CH-UA-Mobile": "?0",
+        "Sec-CH-UA-Platform": '"Windows"',
+    }
+
+
 def _ua_profile(mode: str) -> Dict[str, Any]:
     if mode == "mobile":
         ua = "Mozilla/5.0 (Linux; Android 14; SM-S928N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         vp = {"width": 390, "height": 844}
+        init_script = _mobile_init_script()
+        headers = _mobile_headers()
     elif mode == "windows":
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         vp = {"width": 1280, "height": 900}
+        init_script = _windows_init_script()
+        headers = _windows_headers()
     else:
         ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         vp = {"width": 1280, "height": 900}
+        init_script = "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        headers = None
     mobile = mode == "mobile"
     return {
         "ua": ua,
         "viewport": vp,
         "is_mobile": mobile,
         "has_touch": mobile,
-        "init_script": _mobile_init_script() if mobile else "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});",
-        "extra_http_headers": _mobile_headers() if mobile else None,
+        "init_script": init_script,
+        "extra_http_headers": headers,
     }
 
 

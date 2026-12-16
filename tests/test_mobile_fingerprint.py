@@ -49,8 +49,31 @@ class MobileFingerprintTests(unittest.TestCase):
             "Sec-CH-UA-Platform": '"Android"',
         })
 
+    def test_windows_profile(self):
+        profile = self.server._ua_profile("windows")
+        script = profile["init_script"]
+        self.assertEqual(script, self.server._windows_init_script())
+        for value in (
+            "webdriver", "Win32", "userAgentData", "getHighEntropyValues",
+            "platformVersion", "15.0.0", "Windows",
+        ):
+            self.assertIn(value, script)
+        for value in ("Adreno", "maxTouchPoints", "hardwareConcurrency", "deviceMemory", "WebGL"):
+            self.assertNotIn(value, script)
+        self.assertIs(profile["is_mobile"], False)
+        self.assertIs(profile["has_touch"], False)
+        self.assertEqual(profile["viewport"], {"width": 1280, "height": 900})
+        self.assertIn("Windows NT 10.0; Win64; x64", profile["ua"])
+        headers = profile["extra_http_headers"]
+        self.assertEqual(headers, self.server._windows_headers())
+        self.assertEqual(headers, {
+            "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+            "Sec-CH-UA-Mobile": "?0",
+            "Sec-CH-UA-Platform": '"Windows"',
+        })
+
     def test_desktop_profiles(self):
-        for mode in ("windows", "linux", "unknown"):
+        for mode in ("linux", "unknown"):
             with self.subTest(mode=mode):
                 profile = self.server._ua_profile(mode)
                 self.assertIsNone(profile["extra_http_headers"])
