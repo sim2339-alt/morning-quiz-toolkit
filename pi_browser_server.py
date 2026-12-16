@@ -64,6 +64,7 @@ PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
 UPLOAD_ROOT = Path("/tmp/pi-browser-uploads")
 UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
 RAW_URL = "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/pi_browser_server.py"
+VERSION = "24"
 
 # --- Tapo P110 smart plug (python-kasa, KLAP) ---------------------------------
 # The password is only ever read from the config file written by POST /tapo/config.
@@ -124,6 +125,99 @@ def _clean_singleton_locks(user_dir: Path) -> None:
                 pass
 
 
+def _mobile_init_script() -> str:
+    return """
+(() => {
+    function setProperty(obj, prop, value) {
+        try {
+            Object.defineProperty(obj, prop, {get: () => value, configurable: true});
+        } catch {}
+    }
+
+    setProperty(navigator, 'webdriver', undefined);
+    setProperty(navigator, 'platform', 'Linux armv8l');
+    setProperty(navigator, 'maxTouchPoints', 5);
+    setProperty(navigator, 'hardwareConcurrency', 8);
+    setProperty(navigator, 'deviceMemory', 8);
+
+    const brands = [
+        {brand: 'Google Chrome', version: '131'},
+        {brand: 'Chromium', version: '131'},
+        {brand: 'Not_A Brand', version: '24'}
+    ];
+    const basic = {brands, mobile: true, platform: 'Android'};
+    setProperty(navigator, 'userAgentData', {
+        ...basic,
+        async getHighEntropyValues(hints) {
+            return {
+                ...basic,
+                architecture: 'arm',
+                bitness: '64',
+                fullVersionList: [
+                    {brand: 'Google Chrome', version: '131.0.6778.135'},
+                    {brand: 'Chromium', version: '131.0.6778.135'},
+                    {brand: 'Not_A Brand', version: '24.0.0.0'}
+                ],
+                model: 'SM-S928N',
+                platformVersion: '14.0.0',
+                uaFullVersion: '131.0.6778.135',
+                wow64: false,
+                formFactors: ['Mobile']
+            };
+        },
+        toJSON() {
+            return {...basic};
+        }
+    });
+
+    for (const name of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
+        try {
+            const proto = window[name].prototype;
+            const original = proto.getParameter;
+            function getParameter(parameter) {
+                if (parameter === 0x9245) return 'Qualcomm';
+                if (parameter === 0x9246) return 'Adreno (TM) 750';
+                return original.apply(this, arguments);
+            }
+            Object.defineProperty(getParameter, 'toString', {
+                value: () => original.toString(), configurable: true
+            });
+            proto.getParameter = getParameter;
+        } catch {}
+    }
+})();
+"""
+
+
+def _mobile_headers() -> Dict[str, str]:
+    return {
+        "Sec-CH-UA": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+        "Sec-CH-UA-Mobile": "?1",
+        "Sec-CH-UA-Platform": '"Android"',
+    }
+
+
+def _ua_profile(mode: str) -> Dict[str, Any]:
+    if mode == "mobile":
+        ua = "Mozilla/5.0 (Linux; Android 14; SM-S928N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        vp = {"width": 390, "height": 844}
+    elif mode == "windows":
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        vp = {"width": 1280, "height": 900}
+    else:
+        ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        vp = {"width": 1280, "height": 900}
+    mobile = mode == "mobile"
+    return {
+        "ua": ua,
+        "viewport": vp,
+        "is_mobile": mobile,
+        "has_touch": mobile,
+        "init_script": _mobile_init_script() if mobile else "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});",
+        "extra_http_headers": _mobile_headers() if mobile else None,
+    }
+
+
 def _ensure_page(profile: str = "default", force: bool = False, headless: Optional[bool] = None, ua_mode: Optional[str] = None):
     global _pw, _ctx, _page, _profile, _last_used
     want_headless = True if headless is None else headless
@@ -152,23 +246,17 @@ def _ensure_page(profile: str = "default", force: bool = False, headless: Option
         if not want_headless:
             env.setdefault("DISPLAY", ":99")
         mode = (ua_mode or "mobile").lower()
-        if mode == "mobile":
-            ua = "Mozilla/5.0 (Linux; Android 14; SM-S928N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-            vp = {"width": 390, "height": 844}
-        elif mode == "windows":
-            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            vp = {"width": 1280, "height": 900}
-        else:
-            ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            vp = {"width": 1280, "height": 900}
+        launch_profile = _ua_profile(mode)
         kwargs: Dict[str, Any] = {
             "user_data_dir": str(user_dir),
             "headless": want_headless,
             "env": env,
-            "viewport": vp,
+            "viewport": launch_profile["viewport"],
+            "is_mobile": launch_profile["is_mobile"],
+            "has_touch": launch_profile["has_touch"],
             "locale": "ko-KR",
             "timezone_id": "Asia/Seoul",
-            "user_agent": ua,
+            "user_agent": launch_profile["ua"],
             "args": [
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
@@ -176,13 +264,12 @@ def _ensure_page(profile: str = "default", force: bool = False, headless: Option
                 "--password-store=basic",
             ],
         }
-        if mode == "mobile":
-            kwargs["is_mobile"] = True
-            kwargs["has_touch"] = True
+        if launch_profile["extra_http_headers"] is not None:
+            kwargs["extra_http_headers"] = launch_profile["extra_http_headers"]
         if exe:
             kwargs["executable_path"] = exe
         _ctx = _pw.chromium.launch_persistent_context(**kwargs)
-        _ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+        _ctx.add_init_script(launch_profile["init_script"])
         _page = _ctx.pages[0] if _ctx.pages else _ctx.new_page()
     elif _page is None or _page.is_closed():
         _page = _ctx.pages[-1] if _ctx.pages else _ctx.new_page()
@@ -1198,7 +1285,7 @@ def health():
         busy = ctx is not None and (now - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "23",
+        "version": VERSION,
         **_hard_limit_status(),
         "port": port,
         "chromium": _find_chromium(),

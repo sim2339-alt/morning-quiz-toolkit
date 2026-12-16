@@ -49,7 +49,7 @@ class IdleTimeoutTests(unittest.TestCase):
         self.assertIsNone(health["profile"])
         self.assertEqual(health["inflight"], 0)
         self.assertEqual(health["idle_timeout_sec"], 180)
-        self.assertEqual(health["version"], "23")
+        self.assertEqual(health["version"], "24")
 
     def test_auto_close_after_idle(self):
         server = self.load()
