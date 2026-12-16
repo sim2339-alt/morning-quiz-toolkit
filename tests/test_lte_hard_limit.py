@@ -100,7 +100,7 @@ class HardLimitTests(unittest.TestCase):
             health = self.client.get("/health").json()
             counters.assert_not_called()
             save.assert_not_called()
-        self.assertEqual(health["version"], "21")
+        self.assertEqual(health["version"], "22")
         for body in (health, self.client.get("/lte/usage").json()):
             self.assertEqual(body["hard_limit_gb"], 7.8)
             self.assertIs(body["hard_limit_blocked"], True)

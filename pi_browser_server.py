@@ -223,6 +223,9 @@ class ActionItem(BaseModel):
     files: Optional[Union[str, List[str]]] = None
     cleanup: Optional[bool] = True
     full_page: Optional[bool] = False
+    format: Optional[str] = None
+    quality: Optional[Any] = None  # jpeg 1~100 (검증은 _shot_options에서 400으로)
+    save_as: Optional[str] = None
 
 
 class ActRequest(BaseModel):
@@ -260,6 +263,10 @@ class LteRebootRequest(BaseModel):
 
 
 class ScreenshotRequest(BaseModel):
+    selector: Optional[str] = None
+    format: Optional[str] = None
+    quality: Optional[int] = None
+    save_as: Optional[str] = None
     profile: str = "default"
     full_page: bool = False
     url: Optional[str] = None
@@ -1097,7 +1104,7 @@ def health():
     busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "21",
+        "version": "22",
         **_hard_limit_status(),
         "port": port,
         "chromium": _find_chromium(),
@@ -1270,6 +1277,76 @@ def _resolve_upload_paths(values: Any) -> List[Path]:
     return resolved
 
 
+SHOT_FORMATS = ("png", "jpeg")
+
+
+def _shot_options(fmt: Any, quality: Any):
+    normalized = "png" if fmt is None else str(fmt).strip().lower()
+    if normalized == "jpg":
+        normalized = "jpeg"
+    if normalized not in SHOT_FORMATS:
+        raise HTTPException(400, detail=f"screenshot format must be png or jpeg (got: {fmt})")
+    if normalized == "png":
+        return normalized, None
+    if quality is None:
+        return normalized, 80
+    if isinstance(quality, bool):
+        raise HTTPException(400, detail=f"screenshot quality must be 1..100 (got: {quality})")
+    try:
+        num = float(str(quality).strip())
+    except (TypeError, ValueError):
+        num = None
+    if num is None or num != int(num) or not 1 <= int(num) <= 100:
+        raise HTTPException(400, detail=f"screenshot quality must be 1..100 (got: {quality})")
+    return normalized, int(num)
+
+
+def _shot_save_target(save_as: Optional[str]) -> Optional[Path]:
+    if save_as is None:
+        return None
+    raw = str(save_as).strip()
+    detail = f"save_as must be a plain filename inside {UPLOAD_ROOT}: {raw}"
+    if raw in ("", ".", "..") or any(sep in raw for sep in ("/", "\\", os.sep, "\x00")):
+        raise HTTPException(400, detail=detail)
+    target = (UPLOAD_ROOT / raw).resolve()
+    if target.parent != UPLOAD_ROOT.resolve():
+        raise HTTPException(400, detail=detail)
+    return target
+
+
+def _shot_capture(page, selector: Optional[str], full_page: Optional[bool],
+                  fmt: str, quality: Optional[int]) -> bytes:
+    options = {"type": fmt, "timeout": 30000}
+    if fmt == "jpeg":
+        options["quality"] = quality
+    if selector:
+        return page.locator(selector).first.screenshot(**options)
+    return page.screenshot(full_page=bool(full_page), **options)
+
+
+def _shot_result(page, req: Union[ActionItem, ScreenshotRequest]) -> Dict[str, Any]:
+    fmt, quality = _shot_options(req.format, req.quality)
+    shot = _shot_capture(page, req.selector, req.full_page, fmt, quality)
+    encoded = base64.b64encode(shot).decode("ascii")
+    result = {
+        "url": page.url,
+        "full_page": bool(req.full_page),
+        "selector": req.selector,
+        "format": fmt,
+        "bytes": len(shot),
+        "screenshot_b64": encoded,
+        "image_base64": encoded,
+    }
+    if fmt == "jpeg":
+        result["quality"] = quality
+    if req.save_as is not None:
+        target = _shot_save_target(req.save_as)
+        if target is not None:
+            target.write_bytes(shot)
+            result["saved_path"] = str(target)
+    return result
+
+
 def _run_act(req: ActRequest) -> Dict[str, Any]:
     global _last_used, _page
     page = _ensure_page(req.profile, force=req.force, headless=req.headless, ua_mode=req.ua_mode)
@@ -1309,14 +1386,7 @@ def _run_act(req: ActRequest) -> Dict[str, Any]:
                 continue
             root = page.frame_locator(a.frame) if a.frame else page
             if t == "screenshot":
-                shot = page.screenshot(full_page=bool(a.full_page), timeout=30000)
-                results.append({
-                    "type": t,
-                    "full_page": bool(a.full_page),
-                    "url": page.url,
-                    "bytes": len(shot),
-                    "image_base64": base64.b64encode(shot).decode("ascii"),
-                })
+                results.append({"type": t, **_shot_result(page, a)})
             elif t == "goto" and a.url:
                 page.goto(a.url, wait_until="domcontentloaded", timeout=45000)
                 results.append({"type": t, "url": page.url})
@@ -1451,7 +1521,7 @@ def _run_screenshot(req: ScreenshotRequest) -> Dict[str, Any]:
         page.goto(req.url, wait_until="domcontentloaded", timeout=45000)
     if req.wait_ms:
         page.wait_for_timeout(max(0, min(int(req.wait_ms), 60000)))
-    shot = page.screenshot(full_page=bool(req.full_page), timeout=30000)
+    result = _shot_result(page, req)
     _last_used = time.time()
     try:
         title = page.title()
@@ -1461,12 +1531,9 @@ def _run_screenshot(req: ScreenshotRequest) -> Dict[str, Any]:
         "ok": True,
         "port": port,
         "profile": req.profile,
-        "full_page": bool(req.full_page),
-        "url": page.url,
+        **result,
         "title": title,
-        "bytes": len(shot),
         "captured_at": _now_kst().isoformat(timespec="seconds"),
-        "image_base64": base64.b64encode(shot).decode("ascii"),
     }
 
 
@@ -1478,8 +1545,12 @@ def screenshot(
     wait_ms: int = 0,
     force: bool = False,
     wait_sec: int = 20,
+    selector: Optional[str] = None,
+    format: Optional[str] = None,
+    quality: Optional[str] = None,
+    save_as: Optional[str] = None,
 ):
-    """현재 브라우저 화면을 PNG(base64)로 돌려준다(화면 확인용)."""
+    """현재 브라우저 화면을 base64로 돌려준다(화면 확인용)."""
     wait_limit = max(0, min(wait_sec, 60))
     if not force and wait_limit > 0:
         deadline = time.time() + wait_limit
@@ -1493,7 +1564,9 @@ def screenshot(
                 if rem <= 0:
                     break
                 _state_cond.wait(timeout=min(rem, 1.0))
+    fmt, quality_value = _shot_options(format, quality)
     req = ScreenshotRequest(
+        selector=selector, format=fmt, quality=quality_value, save_as=save_as,
         profile=profile, full_page=full_page, url=url, wait_ms=wait_ms, force=force, wait_sec=wait_sec
     )
     try:

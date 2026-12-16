@@ -67,14 +67,20 @@ curl -s http://100.93.245.50:81/lte/usage
 ```
 - `/net`에 `lte_table`·`lte_table_routes`(테이블 102 내용)를 추가해 fail-closed(blackhole) 여부를 원격에서 확인할 수 있습니다.
 
-### 7. 📸 화면 확인용 스크린샷 (`GET /screenshot`, `/act`의 `screenshot`)
-- 현재 열려 있는 브라우저 화면을 **PNG base64**로 돌려줍니다(사용자가 화면 확인을 요청했을 때만 사용, 평소 응모 루틴에서는 캡처하지 않습니다).
+### 7. 📸 화면 확인용 스크린샷 (`GET /screenshot`, `/act`의 `screenshot`) — v22
+- 현재 열려 있는 브라우저 화면을 base64로 돌려줍니다(사용자가 화면 확인을 요청했을 때만 사용, 평소 응모 루틴에서는 캡처하지 않습니다).
 ```bash
 curl -s "http://100.93.245.50:80/screenshot?full_page=false&profile=default"
-# {"ok":true,"url":"…","bytes":…,"image_base64":"iVBORw0…"}
+# {"ok":true,"url":"…","bytes":…,"format":"png","screenshot_b64":"iVBORw0…","image_base64":"iVBORw0…"}
 ```
-- `/act` 액션으로도 가능합니다: `{"actions":[{"type":"screenshot","full_page":false}]}` → 결과의 `results[i].image_base64`.
+- `/act` 액션으로도 가능합니다: `{"actions":[{"type":"screenshot","full_page":false}]}` → 결과의 `results[i].screenshot_b64`(v20 호환 별칭 `image_base64`도 같은 값으로 함께 옵니다).
 - `full_page=true`면 전체 페이지, `url=`을 주면 그 주소로 이동한 뒤, `wait_ms=`만큼 기다린 뒤 찍습니다.
+- 옵션: `selector`(그 요소만 캡처, CSS 선택자), `format`(`png`|`jpeg`, 기본 `png`), `quality`(jpeg 1~100, 기본 80), `save_as`(파일명만 — `/tmp/pi-browser-uploads/` 안에 저장하고 `saved_path`를 돌려주므로 `/act`의 `set_input_files`로 바로 첨부 가능, `../`나 하위 경로는 HTTP 400).
+```bash
+curl -s "http://100.93.245.50:80/screenshot?format=jpeg&quality=60&selector=%23main"
+curl -s -X POST http://100.93.245.50:80/act -H 'Content-Type: application/json' \
+  -d '{"actions":[{"type":"screenshot","format":"jpeg","quality":70,"save_as":"shot.jpg"}]}'
+```
 
 ### 8. 🛑 월 LTE 하드 한도 자동 차단 (`pi_browser_server.py` v21)
 - 월 LTE 사용량이 `LTE_HARD_LIMIT_GB`(기본 7.8GB)에 도달하면 **:81만** `POST /act`에 HTTP 429와 `{"ok":false,"error":"lte_monthly_limit_reached",…}`를 반환합니다. :80은 차단하지 않습니다.
