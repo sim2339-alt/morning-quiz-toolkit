@@ -12,6 +12,7 @@ import importlib.util
 import ipaddress
 import json
 import os
+import queue
 import shutil
 import socket
 import subprocess
@@ -34,10 +35,12 @@ import uvicorn
 @asynccontextmanager
 async def _lifespan(app):
     _start_idle_thread()
+    _start_schedule_threads()
     try:
         yield
     finally:
         _stop_idle_thread()
+        _stop_schedule_threads()
 
 
 app = FastAPI(title="sinypi-browser", lifespan=_lifespan)
@@ -65,7 +68,239 @@ PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
 UPLOAD_ROOT = Path("/tmp/pi-browser-uploads")
 UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
 RAW_URL = "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/pi_browser_server.py"
-VERSION = "25"
+VERSION = "26"
+
+# --- Notion real-time timetable sync (🖥️ siny서버 실시간 시간표) ---------------
+# Enabled only when all three env vars are set, so a plain local run of the
+# server never talks to Notion and the browser API is never slowed by it.
+NOTION_SCHEDULE_TOKEN = os.environ.get("NOTION_SCHEDULE_TOKEN", "").strip()
+NOTION_SCHEDULE_DB_ID = os.environ.get("NOTION_SCHEDULE_DB_ID", "").strip()
+SERVER_NAME = os.environ.get("SERVER_NAME", "").strip()
+NOTION_API_BASE = "https://api.notion.com/v1"
+NOTION_API_VERSION = "2025-09-03"
+NOTION_TIMEOUT_SEC = 5.0
+NOTION_SCHEDULE_REFRESH_SEC = float(os.environ.get("NOTION_SCHEDULE_REFRESH_SEC", "600"))
+SCHEDULE_BUSY = "🔴 사용중"
+SCHEDULE_OWNER_DONE = "🟡 주인완료·대여가능"
+SCHEDULE_FREE = "🟢 비어있음"
+
+_sched_rows: Dict[str, Dict[str, str]] = {}  # 시간대 -> {"page_id", "owner"}
+_sched_rows_at = 0.0
+_sched_data_source_id: Optional[str] = None
+_sched_open_slot: Optional[str] = None
+_sched_lock = threading.Lock()
+_sched_queue: "queue.Queue" = queue.Queue(maxsize=256)
+_sched_worker: Optional[threading.Thread] = None
+_sched_refresher: Optional[threading.Thread] = None
+_sched_stop = threading.Event()
+
+
+def _schedule_enabled() -> bool:
+    return bool(NOTION_SCHEDULE_TOKEN and NOTION_SCHEDULE_DB_ID and SERVER_NAME)
+
+
+def _schedule_slot(now: Optional[datetime] = None) -> str:
+    """KST 30-minute slot label, e.g. '02:30~03:00', '23:30~24:00'."""
+    now = now or _now_kst()
+    start = now.replace(minute=30 if now.minute >= 30 else 0, second=0, microsecond=0)
+    end = start + timedelta(minutes=30)
+    tail = f"{end:%H:%M}" if end.date() == start.date() else "24:00"
+    return f"{start:%H:%M}~{tail}"
+
+
+def _schedule_stamp(now: Optional[datetime] = None) -> str:
+    return (_now_kst() if now is None else now).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _notion_request(method: str, path: str,
+                    body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        NOTION_API_BASE + path,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {NOTION_SCHEDULE_TOKEN}",
+            "Notion-Version": NOTION_API_VERSION,
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=NOTION_TIMEOUT_SEC) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+    return json.loads(raw) if raw else {}
+
+
+def _schedule_data_source() -> str:
+    global _sched_data_source_id
+    if _sched_data_source_id:
+        return _sched_data_source_id
+    db = _notion_request("GET", f"/databases/{NOTION_SCHEDULE_DB_ID}")
+    sources = db.get("data_sources") or []
+    if not sources:
+        raise RuntimeError("notion database has no data source")
+    _sched_data_source_id = sources[0]["id"]
+    return _sched_data_source_id
+
+
+def _schedule_fetch_rows() -> Dict[str, Dict[str, str]]:
+    rows: Dict[str, Dict[str, str]] = {}
+    cursor: Optional[str] = None
+    for _ in range(5):
+        body: Dict[str, Any] = {
+            "filter": {"property": "서버", "select": {"equals": SERVER_NAME}},
+            "page_size": 100,
+        }
+        if cursor:
+            body["start_cursor"] = cursor
+        data = _notion_request(
+            "POST", f"/data_sources/{_schedule_data_source()}/query", body)
+        for row in data.get("results", []):
+            props = row.get("properties", {})
+            title = props.get("시간대", {}).get("title") or []
+            slot = "".join(t.get("plain_text", "") for t in title).strip()
+            if not slot:
+                continue
+            owner = props.get("고정 주인", {}).get("rich_text") or []
+            rows[slot] = {
+                "page_id": row.get("id"),
+                "owner": "".join(t.get("plain_text", "") for t in owner).strip(),
+            }
+        if not data.get("has_more"):
+            break
+        cursor = data.get("next_cursor")
+    return rows
+
+
+def _schedule_rows(force: bool = False) -> Dict[str, Dict[str, str]]:
+    """Cached {시간대: {page_id, owner}} for this SERVER_NAME."""
+    global _sched_rows, _sched_rows_at
+    with _sched_lock:
+        fresh = bool(_sched_rows) and (time.time() - _sched_rows_at) < NOTION_SCHEDULE_REFRESH_SEC
+        if fresh and not force:
+            return _sched_rows
+    rows = _schedule_fetch_rows()
+    with _sched_lock:
+        _sched_rows = rows
+        _sched_rows_at = time.time()
+        return _sched_rows
+
+
+def _schedule_props(status: str, user: str, stamp: str) -> Dict[str, Any]:
+    return {
+        "현재 상태": {"select": {"name": status}},
+        "현재 사용자": {"rich_text": [{"type": "text", "text": {"content": user}}] if user else []},
+        "마지막 갱신": {"rich_text": [{"type": "text", "text": {"content": stamp}}]},
+    }
+
+
+def _schedule_patch(slot: str, status: str, user: str, stamp: str,
+                    rows: Optional[Dict[str, Dict[str, str]]] = None) -> bool:
+    table = _schedule_rows() if rows is None else rows
+    row = table.get(slot)
+    if not row:
+        return False
+    _notion_request("PATCH", f"/pages/{row['page_id']}",
+                    {"properties": _schedule_props(status, user, stamp)})
+    return True
+
+
+def _schedule_handle(event: Dict[str, Any]) -> None:
+    """Apply one open/close event to Notion. Runs on the worker thread only."""
+    global _sched_open_slot
+    if not _schedule_enabled():
+        return
+    now = _now_kst()
+    stamp = _schedule_stamp(now)
+    rows = _schedule_rows()
+    if event.get("kind") == "open":
+        slot = event.get("slot") or _schedule_slot(now)
+        if slot not in rows:
+            rows = _schedule_rows(force=True)
+        if slot not in rows:
+            print(f"schedule: no notion row for {SERVER_NAME} {slot}",
+                  file=sys.stderr, flush=True)
+            return
+        _schedule_patch(slot, SCHEDULE_BUSY, (event.get("profile") or "").strip(), stamp, rows)
+        _sched_open_slot = slot
+        return
+    profile = (event.get("profile") or "").strip()
+    current = _schedule_slot(now)
+    opened = event.get("slot") or _sched_open_slot
+    targets = ([opened] if opened and opened != current else []) + [current]
+    if any(s not in rows for s in targets):
+        rows = _schedule_rows(force=True)
+    for slot in targets:
+        owner = (rows.get(slot, {}).get("owner") or "").strip()
+        status = SCHEDULE_OWNER_DONE if profile and owner == profile else SCHEDULE_FREE
+        _schedule_patch(slot, status, "", stamp, rows)
+    _sched_open_slot = None
+
+
+def _schedule_worker_loop() -> None:
+    while not _sched_stop.is_set():
+        try:
+            event = _sched_queue.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        try:
+            _schedule_handle(event)
+        except Exception:
+            print("schedule: notion update failed", file=sys.stderr, flush=True)
+            traceback.print_exc()
+        finally:
+            _sched_queue.task_done()
+
+
+def _schedule_refresh_loop() -> None:
+    while not _sched_stop.is_set():
+        try:
+            if _schedule_enabled():
+                _schedule_rows(force=True)
+        except Exception:
+            print("schedule: notion row refresh failed", file=sys.stderr, flush=True)
+        _sched_stop.wait(NOTION_SCHEDULE_REFRESH_SEC)
+
+
+def _schedule_event(kind: str, **kw: Any) -> None:
+    """Queue a Notion update. Never blocks and never raises into the browser path."""
+    if not _schedule_enabled():
+        return
+    try:
+        _sched_queue.put_nowait({"kind": kind, "at": time.time(), **kw})
+    except queue.Full:
+        print("schedule: queue full, event dropped", file=sys.stderr, flush=True)
+
+
+def _start_schedule_threads() -> None:
+    global _sched_worker, _sched_refresher
+    if not _schedule_enabled() or (_sched_worker and _sched_worker.is_alive()):
+        return
+    _sched_stop.clear()
+    _sched_worker = threading.Thread(target=_schedule_worker_loop,
+                                     name="notion-schedule", daemon=True)
+    _sched_worker.start()
+    _sched_refresher = threading.Thread(target=_schedule_refresh_loop,
+                                        name="notion-schedule-refresh", daemon=True)
+    _sched_refresher.start()
+
+
+def _stop_schedule_threads() -> None:
+    _sched_stop.set()
+
+
+def _schedule_state() -> Dict[str, Any]:
+    with _sched_lock:
+        return {
+            "enabled": _schedule_enabled(),
+            "server": SERVER_NAME or None,
+            "database": NOTION_SCHEDULE_DB_ID or None,
+            "rows": len(_sched_rows),
+            "rows_age_sec": round(time.time() - _sched_rows_at, 1) if _sched_rows_at else None,
+            "open_slot": _sched_open_slot,
+            "slot_now": _schedule_slot(),
+            "queued": _sched_queue.qsize(),
+        }
+
 
 # Real domestic (Korean) Samsung Galaxy models. The device is chosen from the
 # profile name with a stable hash, so one profile always looks like one phone,
@@ -390,6 +625,7 @@ def _ensure_page(profile: str = "default", force: bool = False, headless: Option
                 detail=f"Busy with profile '{_profile}' ({int(elapsed)}s ago). Wait or call /close first.",
             )
         try:
+            _schedule_event("close", profile=_profile)
             _ctx.close()
         except Exception:
             pass
@@ -433,6 +669,7 @@ def _ensure_page(profile: str = "default", force: bool = False, headless: Option
         _ctx = _pw.chromium.launch_persistent_context(**kwargs)
         _ctx.add_init_script(launch_profile["init_script"])
         _page = _ctx.pages[0] if _ctx.pages else _ctx.new_page()
+        _schedule_event("open", profile=profile, slot=_schedule_slot())
     elif _page is None or _page.is_closed():
         _page = _ctx.pages[-1] if _ctx.pages else _ctx.new_page()
     _last_used = time.time()
@@ -1448,6 +1685,7 @@ def health():
     return {
         "ok": True,
         "version": VERSION,
+        "schedule": _schedule_state(),
         **_hard_limit_status(),
         "port": port,
         "chromium": _find_chromium(),
@@ -1945,6 +2183,7 @@ def _run_close(*, idle=False) -> Dict[str, Any]:
         print(f"idle_timeout close profile={_profile}", file=sys.stderr, flush=True)
     if _ctx is not None:
         try:
+            _schedule_event("close", profile=_profile)
             _ctx.close()
         finally:
             with _idle_lock:
