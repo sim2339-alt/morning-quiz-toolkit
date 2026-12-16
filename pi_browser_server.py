@@ -2,6 +2,7 @@
 import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
 import http.cookiejar
@@ -28,7 +29,17 @@ from pydantic import BaseModel
 from playwright.sync_api import sync_playwright
 import uvicorn
 
-app = FastAPI(title="sinypi-browser")
+
+@asynccontextmanager
+async def _lifespan(app):
+    _start_idle_thread()
+    try:
+        yield
+    finally:
+        _stop_idle_thread()
+
+
+app = FastAPI(title="sinypi-browser", lifespan=_lifespan)
 port = int(os.environ.get("PI_PORT") or os.environ.get("PI_BROWSER_PORT") or "80")
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pw")
 _state_cond = threading.Condition()
@@ -38,6 +49,15 @@ _page = None
 _profile = "default"
 _last_used = 0.0
 BUSY_TTL_SEC = 180.0
+IDLE_TIMEOUT_SEC = int(os.environ.get("PI_BROWSER_IDLE_SEC", "180"))
+IDLE_CHECK_SEC = max(0.2, float(os.environ.get("PI_BROWSER_IDLE_CHECK_SEC", "10")))
+_last_activity: float = 0.0
+_last_act_at: Optional[float] = None
+_inflight: int = 0
+_idle_closing: bool = False
+_idle_lock = threading.Lock()
+_idle_stop = threading.Event()
+_idle_thread = None
 
 PROFILE_ROOT = Path.home() / ".pi-browser" / "profiles"
 PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
@@ -646,7 +666,9 @@ _usage_lock = threading.Lock()
 _usage_thread = None
 
 
-def _now_kst() -> datetime:
+def _now_kst(epoch: Optional[float] = None) -> datetime:
+    if epoch is not None:
+        return datetime.fromtimestamp(epoch, KST)
     return datetime.now(KST)
 
 
@@ -1099,25 +1121,106 @@ def net():
     }
 
 
+def _request_begin():
+    global _inflight
+    with _idle_lock:
+        _inflight += 1
+
+
+def _request_end(act=False):
+    global _inflight, _last_activity, _last_act_at
+    with _idle_lock:
+        _inflight -= 1
+        _last_activity = time.time()
+        if act:
+            _last_act_at = _last_activity
+
+
+@contextmanager
+def _browser_request(act=False):
+    _request_begin()
+    try:
+        yield
+    finally:
+        _request_end(act)
+
+
+def _idle_due():
+    return (_inflight == 0 and _ctx is not None and _last_activity > 0
+            and time.time() - _last_activity >= IDLE_TIMEOUT_SEC)
+
+
+def _idle_tick() -> bool:
+    global _idle_closing
+    with _idle_lock:
+        if IDLE_TIMEOUT_SEC <= 0 or _idle_closing or not _idle_due():
+            return False
+        _idle_closing = True
+    try:
+        # A request queued ahead of us may refresh the timer on the worker.
+        return _executor.submit(_run_close, idle=True).result(timeout=30)["ok"]
+    finally:
+        with _idle_lock:
+            _idle_closing = False
+
+
+def _idle_loop():
+    while not _idle_stop.wait(IDLE_CHECK_SEC):
+        try:
+            _idle_tick()
+        except Exception:
+            traceback.print_exc()
+
+
+def _start_idle_thread():
+    global _idle_thread
+    if IDLE_TIMEOUT_SEC <= 0 or (_idle_thread and _idle_thread.is_alive()):
+        return
+    _idle_stop.clear()
+    _idle_thread = threading.Thread(target=_idle_loop, name="browser-idle", daemon=True)
+    _idle_thread.start()
+
+
+def _stop_idle_thread():
+    _idle_stop.set()
+    if _idle_thread:
+        _idle_thread.join()
+
+
 @app.get("/health")
 def health():
-    busy = _ctx is not None and (time.time() - _last_used) < BUSY_TTL_SEC
+    with _idle_lock:
+        ctx = _ctx
+        activity = _last_activity if ctx is not None else None
+        inflight = _inflight
+        profile = _profile if ctx is not None else None
+        now = time.time()
+        busy = ctx is not None and (now - _last_used) < BUSY_TTL_SEC
     return {
         "ok": True,
-        "version": "22",
+        "version": "23",
         **_hard_limit_status(),
         "port": port,
         "chromium": _find_chromium(),
-        "profile": _profile,
+        "profile": profile,
         "busy": busy,
-        "tab_count": len(_ctx.pages) if _ctx else 0,
+        "tab_count": len(ctx.pages) if ctx is not None else 0,
+        "last_act_at": _now_kst(activity).isoformat(timespec="seconds") if activity else None,
+        "idle_sec": round(now - activity, 1) if activity else None,
+        "idle_timeout_sec": IDLE_TIMEOUT_SEC,
+        "inflight": inflight,
         "tapo_configured": _tapo_find_config() is not None,
     }
 
 
+@_browser_request()
+def _run_tabs():
+    return {"ok": True, "tabs": _list_tabs()}
+
+
 @app.get("/tabs")
 def tabs():
-    return _executor.submit(lambda: {"ok": True, "tabs": _list_tabs()}).result(timeout=15)
+    return _executor.submit(_run_tabs).result(timeout=15)
 
 
 @app.post("/upload")
@@ -1347,6 +1450,7 @@ def _shot_result(page, req: Union[ActionItem, ScreenshotRequest]) -> Dict[str, A
     return result
 
 
+@_browser_request(act=True)
 def _run_act(req: ActRequest) -> Dict[str, Any]:
     global _last_used, _page
     page = _ensure_page(req.profile, force=req.force, headless=req.headless, ua_mode=req.ua_mode)
@@ -1514,6 +1618,7 @@ def act(req: ActRequest):
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}")
 
 
+@_browser_request()
 def _run_screenshot(req: ScreenshotRequest) -> Dict[str, Any]:
     global _last_used
     page = _ensure_page(req.profile, force=req.force, headless=req.headless, ua_mode=req.ua_mode)
@@ -1577,15 +1682,22 @@ def screenshot(
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}")
 
 
-def _run_close() -> Dict[str, Any]:
-    global _ctx, _page, _last_used
+def _run_close(*, idle=False) -> Dict[str, Any]:
+    global _ctx, _page, _last_used, _last_activity
+    if idle:
+        with _idle_lock:
+            if not _idle_due():
+                return {"ok": False}
+        print(f"idle_timeout close profile={_profile}", file=sys.stderr, flush=True)
     if _ctx is not None:
         try:
             _ctx.close()
         finally:
-            _ctx = None
-            _page = None
-            _last_used = 0.0
+            with _idle_lock:
+                _ctx = None
+                _page = None
+                _last_used = 0.0
+                _last_activity = 0.0
             with _state_cond:
                 _state_cond.notify_all()
     return {"ok": True}
