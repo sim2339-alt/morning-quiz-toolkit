@@ -22,15 +22,17 @@ class MobileFingerprintTests(unittest.TestCase):
     def test_health_version(self):
         client = TestClient(self.server.app)
         self.addCleanup(client.close)
-        self.assertEqual(client.get("/health").json()["version"], "24")
+        self.assertEqual(client.get("/health").json()["version"], "25")
 
     def test_mobile_script(self):
         script = self.server._ua_profile("mobile")["init_script"]
-        self.assertEqual(script, self.server._mobile_init_script())
+        device = self.server._pick_mobile_device("default")
+        self.assertEqual(script, self.server._mobile_init_script(device))
         for value in (
             "webdriver", "Linux armv8l", "maxTouchPoints", "hardwareConcurrency",
-            "deviceMemory", "Qualcomm", "Adreno (TM) 750", "0x9245", "0x9246",
-            "SM-S928N", "14.0.0", "131.0.6778.135", "Not_A Brand",
+            "deviceMemory", device["gl_vendor"], device["gl_renderer"], "0x9245", "0x9246",
+            device["model"], device["android"] + ".0.0",
+            "hardwareConcurrency', {})".format(device["hardware_concurrency"]), "131.0.6778.135", "Not_A Brand",
             "getHighEntropyValues", "WebGLRenderingContext", "WebGL2RenderingContext",
         ):
             with self.subTest(value=value):
@@ -40,7 +42,9 @@ class MobileFingerprintTests(unittest.TestCase):
         profile = self.server._ua_profile("mobile")
         self.assertIs(profile["is_mobile"], True)
         self.assertIs(profile["has_touch"], True)
-        self.assertEqual(profile["viewport"], {"width": 390, "height": 844})
+        device = self.server._pick_mobile_device("default")
+        self.assertEqual(profile["viewport"], device["viewport"])
+        self.assertEqual(profile["device_scale_factor"], device["dpr"])
         headers = profile["extra_http_headers"]
         self.assertEqual(headers, self.server._mobile_headers())
         self.assertEqual(headers, {
@@ -55,10 +59,11 @@ class MobileFingerprintTests(unittest.TestCase):
         self.assertEqual(script, self.server._windows_init_script())
         for value in (
             "webdriver", "Win32", "userAgentData", "getHighEntropyValues",
-            "platformVersion", "15.0.0", "Windows",
+            "platformVersion", "15.0.0", "Windows", "hardwareConcurrency",
+            "deviceMemory", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER",
         ):
             self.assertIn(value, script)
-        for value in ("Adreno", "maxTouchPoints", "hardwareConcurrency", "deviceMemory", "WebGL"):
+        for value in ("Adreno", "maxTouchPoints", "Qualcomm"):
             self.assertNotIn(value, script)
         self.assertIs(profile["is_mobile"], False)
         self.assertIs(profile["has_touch"], False)

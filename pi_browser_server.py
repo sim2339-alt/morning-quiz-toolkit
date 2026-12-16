@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import http.cookiejar
 import importlib
 import importlib.util
@@ -64,7 +65,72 @@ PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
 UPLOAD_ROOT = Path("/tmp/pi-browser-uploads")
 UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
 RAW_URL = "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/pi_browser_server.py"
-VERSION = "24"
+VERSION = "25"
+
+# Real domestic (Korean) Samsung Galaxy models. The device is chosen from the
+# profile name with a stable hash, so one profile always looks like one phone,
+# even after a restart, and different profiles look like different phones.
+MOBILE_DEVICES: List[Dict[str, Any]] = [
+    {"model": "SM-S928N", "name": "Galaxy S24 Ultra", "android": "14",
+     "viewport": {"width": 412, "height": 891}, "dpr": 3.5,
+     "gl_vendor": "Qualcomm", "gl_renderer": "Adreno (TM) 750",
+     "hardware_concurrency": 8, "device_memory": 8},
+    {"model": "SM-S921N", "name": "Galaxy S24", "android": "14",
+     "viewport": {"width": 412, "height": 891}, "dpr": 2.625,
+     "gl_vendor": "Samsung", "gl_renderer": "Samsung Xclipse 940",
+     "hardware_concurrency": 10, "device_memory": 8},
+    {"model": "SM-S918N", "name": "Galaxy S23 Ultra", "android": "14",
+     "viewport": {"width": 412, "height": 882}, "dpr": 3.5,
+     "gl_vendor": "Qualcomm", "gl_renderer": "Adreno (TM) 740",
+     "hardware_concurrency": 8, "device_memory": 8},
+    {"model": "SM-S911N", "name": "Galaxy S23", "android": "14",
+     "viewport": {"width": 412, "height": 891}, "dpr": 2.625,
+     "gl_vendor": "Qualcomm", "gl_renderer": "Adreno (TM) 740",
+     "hardware_concurrency": 8, "device_memory": 8},
+    {"model": "SM-F731N", "name": "Galaxy Z Flip5", "android": "14",
+     "viewport": {"width": 412, "height": 1006}, "dpr": 2.625,
+     "gl_vendor": "Qualcomm", "gl_renderer": "Adreno (TM) 740",
+     "hardware_concurrency": 8, "device_memory": 8},
+    {"model": "SM-A546S", "name": "Galaxy A54 5G", "android": "14",
+     "viewport": {"width": 412, "height": 891}, "dpr": 2.625,
+     "gl_vendor": "ARM", "gl_renderer": "Mali-G68",
+     "hardware_concurrency": 8, "device_memory": 8},
+    {"model": "SM-S908N", "name": "Galaxy S22 Ultra", "android": "13",
+     "viewport": {"width": 412, "height": 880}, "dpr": 3.5,
+     "gl_vendor": "Qualcomm", "gl_renderer": "Adreno (TM) 730",
+     "hardware_concurrency": 8, "device_memory": 8},
+    {"model": "SM-S901N", "name": "Galaxy S22", "android": "13",
+     "viewport": {"width": 412, "height": 891}, "dpr": 2.625,
+     "gl_vendor": "Samsung", "gl_renderer": "Samsung Xclipse 920",
+     "hardware_concurrency": 8, "device_memory": 8},
+    {"model": "SM-G996N", "name": "Galaxy S21+ 5G", "android": "13",
+     "viewport": {"width": 412, "height": 914}, "dpr": 2.625,
+     "gl_vendor": "ARM", "gl_renderer": "Mali-G78",
+     "hardware_concurrency": 8, "device_memory": 8},
+    {"model": "SM-A155N", "name": "Galaxy A15", "android": "14",
+     "viewport": {"width": 360, "height": 800}, "dpr": 2,
+     "gl_vendor": "ARM", "gl_renderer": "Mali-G57",
+     "hardware_concurrency": 8, "device_memory": 4},
+    {"model": "SM-M135N", "name": "Galaxy M13", "android": "13",
+     "viewport": {"width": 360, "height": 800}, "dpr": 2,
+     "gl_vendor": "ARM", "gl_renderer": "Mali-G52",
+     "hardware_concurrency": 8, "device_memory": 4},
+]
+
+
+def _pick_mobile_device(profile: str) -> Dict[str, Any]:
+    """Pick the phone this profile always uses (sha256 -> stable across restarts)."""
+    digest = hashlib.sha256((profile or "default").encode("utf-8")).hexdigest()
+    return MOBILE_DEVICES[int(digest, 16) % len(MOBILE_DEVICES)]
+
+
+def _mobile_ua(device: Dict[str, Any]) -> str:
+    return (
+        "Mozilla/5.0 (Linux; Android {ver}; {model}) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    ).format(ver=device["android"], model=device["model"])
+
+
 
 # --- Tapo P110 smart plug (python-kasa, KLAP) ---------------------------------
 # The password is only ever read from the config file written by POST /tapo/config.
@@ -125,8 +191,9 @@ def _clean_singleton_locks(user_dir: Path) -> None:
                 pass
 
 
-def _mobile_init_script() -> str:
-    return """
+def _mobile_init_script(device: Optional[Dict[str, Any]] = None) -> str:
+    dev = device or MOBILE_DEVICES[0]
+    script = """
 (() => {
     function setProperty(obj, prop, value) {
         try {
@@ -137,8 +204,8 @@ def _mobile_init_script() -> str:
     setProperty(navigator, 'webdriver', undefined);
     setProperty(navigator, 'platform', 'Linux armv8l');
     setProperty(navigator, 'maxTouchPoints', 5);
-    setProperty(navigator, 'hardwareConcurrency', 8);
-    setProperty(navigator, 'deviceMemory', 8);
+    setProperty(navigator, 'hardwareConcurrency', __HC__);
+    setProperty(navigator, 'deviceMemory', __DM__);
 
     const brands = [
         {brand: 'Google Chrome', version: '131'},
@@ -158,8 +225,8 @@ def _mobile_init_script() -> str:
                     {brand: 'Chromium', version: '131.0.6778.135'},
                     {brand: 'Not_A Brand', version: '24.0.0.0'}
                 ],
-                model: 'SM-S928N',
-                platformVersion: '14.0.0',
+                model: '__MODEL__',
+                platformVersion: '__PV__',
                 uaFullVersion: '131.0.6778.135',
                 wow64: false,
                 formFactors: ['Mobile']
@@ -175,8 +242,8 @@ def _mobile_init_script() -> str:
             const proto = window[name].prototype;
             const original = proto.getParameter;
             function getParameter(parameter) {
-                if (parameter === 0x9245) return 'Qualcomm';
-                if (parameter === 0x9246) return 'Adreno (TM) 750';
+                if (parameter === 0x9245) return '__VENDOR__';
+                if (parameter === 0x9246) return '__RENDERER__';
                 return original.apply(this, arguments);
             }
             Object.defineProperty(getParameter, 'toString', {
@@ -187,6 +254,14 @@ def _mobile_init_script() -> str:
     }
 })();
 """
+    return (
+        script.replace("__HC__", str(dev["hardware_concurrency"]))
+        .replace("__DM__", str(dev["device_memory"]))
+        .replace("__MODEL__", dev["model"])
+        .replace("__PV__", "{}.0.0".format(dev["android"]))
+        .replace("__VENDOR__", dev["gl_vendor"])
+        .replace("__RENDERER__", dev["gl_renderer"])
+    )
 
 
 def _mobile_headers() -> Dict[str, str]:
@@ -208,6 +283,8 @@ def _windows_init_script() -> str:
 
     setProperty(navigator, 'webdriver', undefined);
     setProperty(navigator, 'platform', 'Win32');
+    setProperty(navigator, 'hardwareConcurrency', 8);
+    setProperty(navigator, 'deviceMemory', 8);
 
     const brands = [
         {brand: 'Google Chrome', version: '131'},
@@ -238,6 +315,22 @@ def _windows_init_script() -> str:
             return {...basic};
         }
     });
+
+    for (const name of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
+        try {
+            const proto = window[name].prototype;
+            const original = proto.getParameter;
+            function getParameter(parameter) {
+                if (parameter === 0x9245) return 'Google Inc. (NVIDIA)';
+                if (parameter === 0x9246) return 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER Direct3D11 vs_5_0 ps_5_0, D3D11)';
+                return original.apply(this, arguments);
+            }
+            Object.defineProperty(getParameter, 'toString', {
+                value: () => original.toString(), configurable: true
+            });
+            proto.getParameter = getParameter;
+        } catch {}
+    }
 })();
 """
 
@@ -250,26 +343,35 @@ def _windows_headers() -> Dict[str, str]:
     }
 
 
-def _ua_profile(mode: str) -> Dict[str, Any]:
+def _ua_profile(mode: str, profile: str = "default") -> Dict[str, Any]:
     if mode == "mobile":
-        ua = "Mozilla/5.0 (Linux; Android 14; SM-S928N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-        vp = {"width": 390, "height": 844}
-        init_script = _mobile_init_script()
+        device = _pick_mobile_device(profile)
+        ua = _mobile_ua(device)
+        vp = dict(device["viewport"])
+        init_script = _mobile_init_script(device)
         headers = _mobile_headers()
+        dpr = device["dpr"]
+        device_model: Optional[str] = device["model"]
     elif mode == "windows":
         ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         vp = {"width": 1280, "height": 900}
         init_script = _windows_init_script()
         headers = _windows_headers()
+        dpr = 1
+        device_model = None
     else:
         ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         vp = {"width": 1280, "height": 900}
         init_script = "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
         headers = None
+        dpr = 1
+        device_model = None
     mobile = mode == "mobile"
     return {
         "ua": ua,
         "viewport": vp,
+        "device_scale_factor": dpr,
+        "device_model": device_model,
         "is_mobile": mobile,
         "has_touch": mobile,
         "init_script": init_script,
@@ -305,12 +407,13 @@ def _ensure_page(profile: str = "default", force: bool = False, headless: Option
         if not want_headless:
             env.setdefault("DISPLAY", ":99")
         mode = (ua_mode or "mobile").lower()
-        launch_profile = _ua_profile(mode)
+        launch_profile = _ua_profile(mode, profile=profile)
         kwargs: Dict[str, Any] = {
             "user_data_dir": str(user_dir),
             "headless": want_headless,
             "env": env,
             "viewport": launch_profile["viewport"],
+            "device_scale_factor": launch_profile["device_scale_factor"],
             "is_mobile": launch_profile["is_mobile"],
             "has_touch": launch_profile["has_touch"],
             "locale": "ko-KR",
@@ -1479,9 +1582,14 @@ def tapo_cycle(req: Optional[TapoCycleRequest] = None):
     return _tapo_action("cycle", delay_s=delay)
 
 
+def _update_url() -> str:
+    """RAW_URL with a cache-busting query, so the GitHub CDN cannot serve a stale build."""
+    return "{}?t={}".format(RAW_URL, int(time.time() * 1000))
+
+
 @app.post("/update")
 def update():
-    with urllib.request.urlopen(RAW_URL, timeout=15) as r:
+    with urllib.request.urlopen(_update_url(), timeout=15) as r:
         code = r.read()
     Path("/opt/pi-browser/server.py").write_bytes(code)
     threading.Timer(0.5, lambda: os._exit(0)).start()
