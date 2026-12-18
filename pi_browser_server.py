@@ -11,6 +11,7 @@ import importlib
 import importlib.util
 import ipaddress
 import json
+import math
 import os
 import queue
 import shutil
@@ -68,7 +69,7 @@ PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
 UPLOAD_ROOT = Path("/tmp/pi-browser-uploads")
 UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
 RAW_URL = "https://raw.githubusercontent.com/sim2339-alt/morning-quiz-toolkit/main/pi_browser_server.py"
-VERSION = "26"
+VERSION = "27"
 
 # --- Notion real-time timetable sync (🖥️ siny서버 실시간 시간표) ---------------
 # Enabled only when all three env vars are set, so a plain local run of the
@@ -989,6 +990,7 @@ LTE_ROUTER_PASSWORD = os.environ.get("LTE_ROUTER_PASSWORD", "admin")
 LTE_LOGIN_PATH = "/api/loginInfo/loginWithPwd2PC?locale=en"
 LTE_FUN_PATH = "/api/system/fun?locale=en"
 LTE_REBOOT_TYPE = os.environ.get("LTE_REBOOT_TYPE", "0")
+PI_LTE_IFACE = os.environ.get("PI_LTE_IFACE", "").strip()
 LTE_IFACE = os.environ.get("LTE_IFACE", "").strip()
 IP_PROBE_URL = os.environ.get("IP_PROBE_URL", "https://api.ipify.org")
 LTE_REBOOT_TIMEOUT = int(os.environ.get("LTE_REBOOT_TIMEOUT", "240"))
@@ -1093,6 +1095,8 @@ def _addr_snapshot() -> Dict[str, str]:
 
 
 def _lte_iface_name(addr: Optional[Dict[str, str]] = None) -> Optional[str]:
+    if PI_LTE_IFACE:
+        return PI_LTE_IFACE
     if LTE_IFACE:
         return LTE_IFACE
     addr = addr if addr is not None else _addr_snapshot()
@@ -1137,13 +1141,20 @@ def _lte_router_reachable(timeout: float = 3.0) -> bool:
 # re-enumerates (USB replug, mini PC reboot), so every sample is a delta:
 #   cur >= last -> cur - last   (normal growth)
 #   cur <  last -> cur          (counter reset: dongle or PC restart)
-# Only one process writes the file (the :81 LTE server, or LTE_USAGE_WRITER=1),
-# so the :80 server and the :81 server never race; a flock covers the rest.
-LTE_USAGE_PATH = Path(os.environ.get("LTE_USAGE_PATH", "/opt/pi-browser/lte_usage.json"))
-LTE_USAGE_FALLBACK_PATH = Path.home() / ".pi-browser" / "lte_usage.json"
+# Keep the path stable even when a dongle is temporarily disconnected.
+_usage_iface = PI_LTE_IFACE or LTE_IFACE
+_usage_filename = f"lte_usage_{port}_{_usage_iface}.json" if _usage_iface else f"lte_usage_{port}.json"
+LTE_USAGE_PATH = Path(os.environ.get("LTE_USAGE_PATH") or f"/opt/pi-browser/{_usage_filename}")
+LTE_USAGE_FALLBACK_PATH = Path.home() / ".pi-browser" / _usage_filename
+try:
+    LTE_DAILY_LIMIT_MB = float(os.environ.get("PI_LTE_DAILY_LIMIT_MB") or 0)
+    if not math.isfinite(LTE_DAILY_LIMIT_MB):
+        LTE_DAILY_LIMIT_MB = 0.0
+except ValueError:
+    LTE_DAILY_LIMIT_MB = 0.0
 LTE_USAGE_LIMIT_GB = float(os.environ.get("LTE_USAGE_LIMIT_GB", "8"))
 LTE_USAGE_ALERT_GB = float(os.environ.get("LTE_USAGE_ALERT_GB", "7.5"))
-# Only :81 blocks browser actions, resetting at midnight KST each month.
+# The monthly hard limit applies only to :81.
 LTE_HARD_LIMIT_GB = float(os.environ.get("LTE_HARD_LIMIT_GB", "7.8"))
 LTE_USAGE_INTERVAL = max(5, int(os.environ.get("LTE_USAGE_INTERVAL", "30")))
 LTE_USAGE_WRITER_ENV = os.environ.get("LTE_USAGE_WRITER", "").strip().lower()
@@ -1159,12 +1170,11 @@ def _now_kst(epoch: Optional[float] = None) -> datetime:
 
 
 def _usage_is_writer() -> bool:
-    """Only the LTE server keeps the totals, so the other port never writes."""
     if LTE_USAGE_WRITER_ENV in ("1", "true", "yes", "on"):
         return True
     if LTE_USAGE_WRITER_ENV in ("0", "false", "no", "off"):
         return False
-    return port == 81
+    return port == 81 or bool(PI_LTE_IFACE) or LTE_DAILY_LIMIT_MB > 0
 
 
 def _iface_counters(iface: Optional[str]):
@@ -1244,7 +1254,7 @@ def _usage_lock_release(handle) -> None:
 
 
 def _usage_sample(write: Optional[bool] = None) -> Dict[str, Any]:
-    """Add the traffic seen since the previous sample to the current month."""
+    """Add the traffic seen since the previous sample to the current day and month."""
     if write is None:
         write = _usage_is_writer()
     with _usage_lock:
@@ -1261,6 +1271,19 @@ def _usage_sample(write: Optional[bool] = None) -> Dict[str, Any]:
             iface = _lte_iface_name()
             rx, tx, counter_error = _iface_counters(iface)
             months = state.get("months") if isinstance(state.get("months"), dict) else {}
+            day = now.date().isoformat()
+            same_day = state.get("day") == day
+            day_rx = int(state.get("day_rx_bytes") or 0)
+            day_tx = int(state.get("day_tx_bytes") or 0)
+            days = dict(state["days"]) if isinstance(state.get("days"), dict) else {}
+            if not same_day:
+                if state.get("day"):
+                    days[str(state["day"])] = {
+                        "rx_bytes": day_rx,
+                        "tx_bytes": day_tx,
+                        "updated_at": state.get("updated_at"),
+                    }
+                day_rx = day_tx = 0
             same_month = state.get("month") == month
             acc_rx = int(state.get("rx_bytes") or 0) if same_month else 0
             acc_tx = int(state.get("tx_bytes") or 0) if same_month else 0
@@ -1289,6 +1312,11 @@ def _usage_sample(write: Optional[bool] = None) -> Dict[str, Any]:
                 acc_rx += delta_rx
                 acc_tx += delta_tx
             new_state: Dict[str, Any] = {
+                "day": day,
+                "day_rx_bytes": day_rx + delta_rx,
+                "day_tx_bytes": day_tx + delta_tx,
+                "day_started_at": state.get("day_started_at") if same_day else stamp,
+                "days": dict(list(days.items())[-31:]),
                 "month": month,
                 "iface": iface or state.get("iface"),
                 "rx_bytes": acc_rx,
@@ -1316,6 +1344,28 @@ def _usage_sample(write: Optional[bool] = None) -> Dict[str, Any]:
             return new_state
         finally:
             _usage_lock_release(handle)
+
+
+def _next_day_start_kst(now: datetime) -> datetime:
+    return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _daily_limit_status(state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    state = state if state is not None else _usage_load()[0]
+    now = _now_kst()
+    day = now.date().isoformat()
+    total = 0
+    if state.get("day") == day:
+        total = int(state.get("day_rx_bytes") or 0) + int(state.get("day_tx_bytes") or 0)
+    applies = LTE_DAILY_LIMIT_MB > 0
+    return {
+        "daily_limit_mb": LTE_DAILY_LIMIT_MB,
+        "daily_limit_applies": applies,
+        "daily_limit_blocked": applies and total >= LTE_DAILY_LIMIT_MB * 1024 ** 2,
+        "daily_total_mb": round(total / 1024 ** 2, 1),
+        "daily_date": day,
+        "daily_resets_at": _next_day_start_kst(now).isoformat(),
+    }
 
 
 def _next_month_start_kst(now: datetime) -> datetime:
@@ -1375,6 +1425,7 @@ def _usage_payload(state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         "counter_error": live_error,
         "counter_reset_seen": bool(state.get("counter_reset_seen")),
         **_hard_limit_status(state),
+        **_daily_limit_status(state),
         "previous_months": state.get("months") or {},
     }
 
@@ -1687,6 +1738,7 @@ def health():
         "version": VERSION,
         "schedule": _schedule_state(),
         **_hard_limit_status(),
+        **_daily_limit_status(),
         "port": port,
         "chromium": _find_chromium(),
         "profile": profile,
@@ -2074,7 +2126,9 @@ def _run_act(req: ActRequest) -> Dict[str, Any]:
 
 @app.post("/act")
 def act(req: ActRequest):
-    status = _hard_limit_status(_usage_sample())
+    state = _usage_sample()
+    status = _hard_limit_status(state)
+    daily = _daily_limit_status(state)
     if status["hard_limit_blocked"]:
         return JSONResponse(status_code=429, content={
             "ok": False,
@@ -2086,6 +2140,21 @@ def act(req: ActRequest):
             "detail": (
                 f"월 LTE 데이터 {LTE_HARD_LIMIT_GB:g}GB 한도에 도달해 2서버(:81)가 자동 차단되었습니다. "
                 "다음 달 1일 00:00(KST)에 자동 해제됩니다."
+            ),
+        })
+
+    if daily["daily_limit_blocked"]:
+        server_label = {80: "1서버", 81: "2서버"}.get(port, f"{port}서버")
+        return JSONResponse(status_code=429, content={
+            "ok": False,
+            "error": "lte_daily_limit_reached",
+            "total_mb": daily["daily_total_mb"],
+            "limit_mb": daily["daily_limit_mb"],
+            "date": daily["daily_date"],
+            "resets_at": daily["daily_resets_at"],
+            "detail": (
+                f"일 LTE 데이터 {LTE_DAILY_LIMIT_MB:g}MB 한도에 도달해 {server_label}(:{port})가 자동 차단되었습니다. "
+                "다음 날 00:00(KST)에 자동 해제됩니다."
             ),
         })
 

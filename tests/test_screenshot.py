@@ -131,7 +131,7 @@ class ScreenshotTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
 
     def test_health(self):
-        self.assertEqual(self.client.get("/health").json()["version"], "26")
+        self.assertEqual(self.client.get("/health").json()["version"], "27")
 
     def test_get_screenshot(self):
         response = self.client.get("/screenshot?format=jpeg&quality=30&selector=%23main")

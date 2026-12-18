@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # sinymini 듀얼 LTE 라우터 전용 설정
-#   · :80 (pi-browser)     → 2번째 LTE 라우터 (enxac0033aa9633, table 101, fail-closed)
-#   · :81 (pi-browser-lte) → 1번째 LTE 라우터 (enx025002326664, table 102, fail-closed)
+#   · 1서버 :80 (pi-browser)     → 2번째 LTE 라우터 (enxac0033aa9633, table 101, fail-closed) 일 500MB 한도 (00:00 KST 초기화)
+#   · 2서버 :81 (pi-browser-lte) → 1번째 LTE 라우터 (enx025002326664, table 102, fail-closed) 월 7.8GB 한도 유지
 #   · Wi-Fi (wlp3s0)       → 본체 관리·업데이트·Tailscale 전용 (main metric 50)
 set -euo pipefail
 export LC_ALL=C
@@ -15,6 +15,7 @@ LTE_BH_METRIC="${LTE_BH_METRIC:-9999}"
 LTE_LIVE_METRIC="${LTE_LIVE_METRIC:-100}"
 
 LTE1_IFACE="${LTE1_IFACE:-enxac0033aa9633}"
+LTE1_DAILY_LIMIT_MB="${LTE1_DAILY_LIMIT_MB:-500}"
 LTE1_PORT="${LTE1_PORT:-80}"
 LTE1_TABLE="${LTE1_TABLE:-101}"
 LTE1_MARK="${LTE1_MARK:-0x101}"
@@ -149,16 +150,23 @@ step "4/9 1서버(:$LTE1_PORT) · 2서버(:$LTE2_PORT) 서비스 확인"
 TS_IP="$(tailscale ip -4 2>/dev/null | awk 'NR==1 {print}' || true)"
 HOST="${TS_IP:-0.0.0.0}"
 
-if ! grep -q PI_PORT "$PI_DIR/server.py" 2>/dev/null; then
-  tmp="$(mktemp)"
-  curl -fsSL "$REPO_RAW/pi_browser_server.py" -o "$tmp"
-  grep -q PI_PORT "$tmp" || die "내려받은 서버가 PI_PORT를 지원하지 않습니다."
-  SUDO install -D -o "$RUN_USER" -m 0644 "$tmp" "$PI_DIR/server.py"
-  rm -f "$tmp"
-fi
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+curl -fsSL "$REPO_RAW/pi_browser_server.py" -o "$tmp" || die "서버 다운로드 실패"
+for setting in PI_PORT PI_LTE_IFACE PI_LTE_DAILY_LIMIT_MB; do
+  grep -q "$setting" "$tmp" || die "내려받은 서버가 $setting 설정을 지원하지 않습니다."
+done
+SUDO install -D -o "$RUN_USER" -m 0644 "$tmp" "$PI_DIR/server.py"
+rm -f "$tmp"
+trap - EXIT
 
 SUDO mkdir -p /etc/systemd/system/pi-browser.service.d
-printf '[Service]\nEnvironment=PI_PORT=%s\n' "$LTE1_PORT" | SUDO tee /etc/systemd/system/pi-browser.service.d/10-port.conf >/dev/null
+SUDO tee /etc/systemd/system/pi-browser.service.d/10-port.conf >/dev/null <<EOF
+[Service]
+Environment=PI_PORT=$LTE1_PORT
+Environment=PI_LTE_IFACE=$LTE1_IFACE
+Environment=PI_LTE_DAILY_LIMIT_MB=$LTE1_DAILY_LIMIT_MB
+EOF
 
 SUDO tee /etc/systemd/system/pi-browser-lte.service >/dev/null <<EOF
 [Unit]
@@ -172,6 +180,7 @@ User=$RUN_USER
 Environment=HOME=$RUN_HOME
 Environment=PI_BROWSER_HOST=$HOST
 Environment=PI_PORT=$LTE2_PORT
+Environment=PI_LTE_IFACE=$LTE2_IFACE
 ExecStart=$PI_DIR/venv/bin/python $PI_DIR/server.py
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 Restart=always

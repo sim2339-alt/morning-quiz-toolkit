@@ -22,7 +22,7 @@ class MobileFingerprintTests(unittest.TestCase):
     def test_health_version(self):
         client = TestClient(self.server.app)
         self.addCleanup(client.close)
-        self.assertEqual(client.get("/health").json()["version"], "26")
+        self.assertEqual(client.get("/health").json()["version"], "27")
 
     def test_mobile_script(self):
         script = self.server._ua_profile("mobile")["init_script"]

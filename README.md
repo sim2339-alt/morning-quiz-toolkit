@@ -55,10 +55,12 @@ curl -s -X POST http://100.93.245.50:81/lte/reboot -H 'Content-Type: application
 - 라우터 API: 로그인 `POST /api/loginInfo/loginWithPwd2PC?locale=en`(`account=useradmin&pwd=…`), 재부팅 `POST /api/system/fun?locale=en`(`type=0`). 비밀번호·주소·재부팅 코드·인터페이스·기본 대기시간은 `LTE_ROUTER_PASSWORD`·`LTE_ROUTER_URL`·`LTE_REBOOT_TYPE`·`LTE_IFACE`·`LTE_REBOOT_TIMEOUT` 환경변수로 바꿀 수 있습니다.
 - 실측(2026-12-15): 재부팅 명령 후 10.9초에 회선이 끊기고 약 2~4분 뒤 LTE IP가 `223.38.182.26` → `223.38.182.108`로 바뀌어 복구됐습니다. `mini-lte-setup.sh`를 적용한 뒤에는 복구 동안 `:81`이 와이파이로 우회하지 않고 **차단(fail-closed)**되며, 우회한 와이파이 IP는 `fallback_ip_while_down`에만 기록됩니다.
 
-### 6. 📊 월별 LTE 데이터 사용량 (`GET /lte/usage`, `pi_browser_server.py` v20)
-- 라우터의 `getDataUsage`는 재부팅마다 0으로 초기화되고 일별·월별 이력이 없어, **LTE 인터페이스의 커널 카운터**(`/sys/class/net/<iface>/statistics/rx_bytes`·`tx_bytes`)로 **매월 1일(KST) 리셋되는 월 누적 사용량**을 디스크(`/opt/pi-browser/lte_usage.json`, 쓰기 불가 시 `~/.pi-browser/lte_usage.json`)에 쌓습니다.
+### 6. 📊 일별·월별 LTE 데이터 사용량 (`GET /lte/usage`, `pi_browser_server.py` v27)
+- sinymini는 `PI_LTE_IFACE`로 1서버(:80, LG U+ `enxac0033aa9633`)와 2서버(:81, SKT `enx025002326664`)의 사용량과 IP 조회 대상을 고정합니다. 미설정 시 `LTE_IFACE`, 자동 감지 순으로 선택합니다.
+- 1서버는 `PI_LTE_DAILY_LIMIT_MB=500`으로 설정합니다. 일일 한도에 도달하면 `POST /act`는 강제 요청에도 HTTP 429(`lte_daily_limit_reached`)와 사용량·한도·날짜·초기화 시각을 반환합니다. 매일 00:00 KST에 해제되며 기본값 0은 일일 제한을 끕니다. 2서버는 매월 1일 00:00 KST에 초기화되는 월 7.8GB 한도를 유지합니다.
+- 커널 카운터 누적값은 `/opt/pi-browser/lte_usage_{port}_{iface}.json`에 저장합니다. 인터페이스를 지정하지 않으면 `lte_usage_{port}.json`을 사용하며, 쓰기 실패 시 `~/.pi-browser/`에 같은 이름으로 저장합니다. `LTE_USAGE_PATH`로 기본 경로를 바꿀 수 있습니다.
 - 동글 재연결·미니 PC 재부팅으로 카운터가 0이 되거나 줄어들 수 있어, 직전 샘플과 비교해 `cur >= last`면 `cur-last`, `cur < last`면 `cur`를 더하는 **델타 누적** 방식입니다. 30초 간격 백그라운드 스레드 + `GET /lte/usage` 호출 시 + `POST /lte/reboot` 직전에 샘플링합니다.
-- 쓰기는 **한 프로세스만**(`:81` 또는 `LTE_USAGE_WRITER=1`)이 하며 `flock`으로 한 번 더 막습니다. `LTE_USAGE_PATH`·`LTE_USAGE_LIMIT_GB`(8)·`LTE_USAGE_ALERT_GB`(7.5)·`LTE_USAGE_INTERVAL`(30) 환경변수로 조정합니다.
+- 기본적으로 :81 또는 `PI_LTE_IFACE`나 양수 일일 한도를 설정한 서버가 기록합니다. `LTE_USAGE_WRITER`로 쓰기 여부를 지정할 수 있습니다. `LTE_USAGE_LIMIT_GB`(8)·`LTE_USAGE_ALERT_GB`(7.5)·`LTE_USAGE_INTERVAL`(30) 환경변수로 조정합니다.
 ```bash
 curl -s http://100.93.245.50:81/lte/usage
 # {"ok":true,"month":"2026-12","iface":"enx025002326664","rx_bytes":…,"tx_bytes":…,
