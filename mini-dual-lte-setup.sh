@@ -376,6 +376,10 @@ ExecStart=/usr/local/sbin/pi-lte-mark.sh
 WantedBy=multi-user.target
 EOF
 
+SUDO mkdir -p /etc/systemd/system/pi-browser.service.d /etc/systemd/system/pi-browser-lte.service.d
+printf '[Service]\nExecStartPost=+/usr/local/sbin/pi-lte-mark.sh\n' | SUDO tee /etc/systemd/system/pi-browser.service.d/20-lte-mark.conf >/dev/null
+printf '[Service]\nExecStartPost=+/usr/local/sbin/pi-lte-mark.sh\n' | SUDO tee /etc/systemd/system/pi-browser-lte.service.d/20-lte-mark.conf >/dev/null
+
 step "7/9 정책 라우팅 규칙 적용"
 SUDO systemctl daemon-reload
 SUDO systemctl enable pi-lte-mark
@@ -406,10 +410,11 @@ SCRIPT
 SUDO install -o root -g root -m 0755 "$TMPHELPER" /etc/NetworkManager/dispatcher.d/90-lte-routing
 rm -f "$TMPHELPER"
 
-step "9/9 1·2서버 재시작 및 출구 IP 3종 검증"
+step "9/9 1·2서버 재시작 후 마킹 재적용 및 출구 IP 3종 검증"
 SUDO systemctl restart pi-browser || warn "pi-browser 재시작 실패"
 SUDO systemctl restart pi-browser-lte || warn "pi-browser-lte 재시작 실패"
-sleep 3
+SUDO systemctl restart pi-lte-mark || warn "pi-lte-mark 재적용 실패"
+sleep 2
 
 ext_ip_port() {
   local json
