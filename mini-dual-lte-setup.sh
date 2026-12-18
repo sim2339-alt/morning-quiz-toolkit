@@ -75,13 +75,13 @@ is_connected() {
 }
 
 address() {
-  "$IP" -o -4 addr show dev "$1" scope global | awk 'NR==1 {print $4}'
+  "$IP" -o -4 addr show dev "$1" scope global 2>/dev/null | awk 'NR==1 {print $4}'
 }
 
 gateway() {
   local gw
-  gw="$("$IP" -4 route show default dev "$1" | awk '$2=="via" && !gw {gw=$3} END {print gw}')"
-  if [ -z "$gw" ]; then gw="$("$NM" -g IP4.GATEWAY device show "$1" | awk 'NR==1 {print}')"; fi
+  gw="$("$IP" -4 route show default dev "$1" 2>/dev/null | awk '$2=="via" && !gw {gw=$3} END {print gw}')"
+  if [ -z "$gw" ]; then gw="$("$NM" -g IP4.GATEWAY device show "$1" 2>/dev/null | awk 'NR==1 {print}' || true)"; fi
   printf '%s\n' "$gw"
 }
 
@@ -98,11 +98,11 @@ for dev in "$WIFI_IFACE" "$LTE1_IFACE" "$LTE2_IFACE"; do
     warn "$dev 는 현재 미연결/대기 상태입니다 (fail-closed 유지)."
     continue
   fi
-  CONN[$dev]="$("$NM" -e no -g GENERAL.CONNECTION device show "$dev")"
+  CONN[$dev]="$("$NM" -e no -g GENERAL.CONNECTION device show "$dev" 2>/dev/null || true)"
   GW[$dev]="$(gateway "$dev")"
   cidr="$(address "$dev")"
-  [ -n "${CONN[$dev]}" ] && [ -n "$cidr" ] && [ -n "${GW[$dev]}" ] || die "$dev 연결 정보가 부족합니다."
-  info "$dev / ${CONN[$dev]} / $cidr / 게이트웨이 ${GW[$dev]}"
+  [ -n "$cidr" ] && [ -n "${GW[$dev]}" ] || die "$dev 연결 정보가 부족합니다."
+  info "$dev / ${CONN[$dev]:-unmanaged} / $cidr / 게이트웨이 ${GW[$dev]}"
 done
 
 step "2/9 Wi-Fi 기본 경로 유지 및 LTE metric 하향"
