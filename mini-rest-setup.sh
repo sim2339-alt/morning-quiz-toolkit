@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sinymini 매일 새벽 05:30 안전 종료 -> 05:55 자동 기상 (rtcwake -m off)
+# sinymini 평일(월~금) 새벽 05:30 안전 종료 -> 05:55 자동 기상 (rtcwake -m off)
 set -euo pipefail
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -49,10 +49,10 @@ EOF
 
 SUDO tee /etc/systemd/system/sinymini-rest.timer >/dev/null <<'EOF'
 [Unit]
-Description=Run sinymini-rest daily at 05:30
+Description=Run sinymini-rest Mon..Fri at 05:30
 
 [Timer]
-OnCalendar=*-*-* 05:30:00
+OnCalendar=Mon..Fri *-*-* 05:30:00
 Persistent=false
 
 [Install]
