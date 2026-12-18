@@ -71,9 +71,7 @@ detect_wifi() {
 }
 
 is_connected() {
-  local st
-  st="$("$NM" -t -f DEVICE,STATE dev | awk -F: -v d="$1" '$1==d {print $2; exit}')"
-  [ "$st" = "connected" ]
+  [ -n "$(address "$1")" ]
 }
 
 address() {
@@ -206,7 +204,7 @@ helper_header() {
   cat <<'SCRIPT'
 setup_table() {
   local dev="$1" table="$2" cidr gw src a b c d prefix net subnet line
-  if ! "$IP" route show table "$table" | grep -q '^blackhole default'; then
+  if ! "$IP" route show table "$table" 2>/dev/null | grep -q '^blackhole default'; then
     "$IP" route add blackhole default metric "$LTE_BH_METRIC" table "$table"
   fi
   if ! is_connected "$dev"; then
@@ -225,7 +223,7 @@ setup_table() {
   net=$(( ((a<<24) | (b<<16) | (c<<8) | d) & (0xffffffff << (32-prefix)) ))
   printf -v subnet '%d.%d.%d.%d/%d' "$((net>>24))" "$((net>>16 & 255))" "$((net>>8 & 255))" "$((net & 255))" "$prefix"
 
-  "$IP" route show table "$table" | while IFS= read -r line; do
+  "$IP" route show table "$table" 2>/dev/null | while IFS= read -r line; do
     case "$line" in
       default\ blackhole*) ;;
       default*) "$IP" route del $line table "$table" 2>/dev/null || true ;;
@@ -243,6 +241,15 @@ SUDO install -o root -g root -m 0755 "$TMPHELPER" "$ROUTE"
 SUDO "$ROUTE" || warn "라우팅 테이블 적용 확인 필요"
 
 step "6/9 듀얼 LTE 패킷 마킹 설정"
+CG1="$(systemctl show -p ControlGroup --value pi-browser 2>/dev/null || echo /system.slice/pi-browser.service)"
+CG1="${CG1#/}"
+[ -n "$CG1" ] || CG1="system.slice/pi-browser.service"
+CG2="$(systemctl show -p ControlGroup --value pi-browser-lte 2>/dev/null || echo /system.slice/pi-browser-lte.service)"
+CG2="${CG2#/}"
+[ -n "$CG2" ] || CG2="system.slice/pi-browser-lte.service"
+CG1_LVL="$(awk -F/ '{print NF}' <<<"$CG1")"
+CG2_LVL="$(awk -F/ '{print NF}' <<<"$CG2")"
+info "cgroup1(lvl $CG1_LVL)=$CG1 | cgroup2(lvl $CG2_LVL)=$CG2"
 SUDO sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null
 SUDO sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null
 for dev in "$LTE1_IFACE" "$LTE2_IFACE"; do
@@ -257,6 +264,8 @@ done
 
 {
   helper_header
+  printf 'CG1=%q\nCG1_LVL=%q\nCG2=%q\nCG2_LVL=%q\n' "$CG1" "$CG1_LVL" "$CG2" "$CG2_LVL"
+  helper_header_done=1
   declare -f find_bin warn
   cat <<'SCRIPT'
 NFT="$(find_bin nft 2>/dev/null || true)"
@@ -290,8 +299,8 @@ table ip pi_lte {
   chain out {
     type route hook output priority mangle; policy accept;
     ip daddr @bypass4 return
-    socket cgroupv2 level 2 "system.slice/pi-browser.service" meta mark set $LTE1_MARK
-    socket cgroupv2 level 2 "system.slice/pi-browser-lte.service" meta mark set $LTE2_MARK
+    socket cgroupv2 level $CG1_LVL "$CG1" meta mark set $LTE1_MARK
+    socket cgroupv2 level $CG2_LVL "$CG2" meta mark set $LTE2_MARK
     counter
   }
   chain post {
@@ -311,8 +320,8 @@ iptables_mark() {
   for cidr in "${bypass[@]}"; do
     "$IPT" -t mangle -A PI_LTE -d "$cidr" -j RETURN || return 1
   done
-  "$IPT" -t mangle -A PI_LTE -m cgroup --path system.slice/pi-browser.service -j MARK --set-mark "$LTE1_MARK" || return 1
-  "$IPT" -t mangle -A PI_LTE -m cgroup --path system.slice/pi-browser-lte.service -j MARK --set-mark "$LTE2_MARK" || return 1
+  "$IPT" -t mangle -A PI_LTE -m cgroup --path "$CG1" -j MARK --set-mark "$LTE1_MARK" || return 1
+  "$IPT" -t mangle -A PI_LTE -m cgroup --path "$CG2" -j MARK --set-mark "$LTE2_MARK" || return 1
   "$IPT" -t mangle -C OUTPUT -j PI_LTE 2>/dev/null || "$IPT" -t mangle -I OUTPUT 1 -j PI_LTE
 
   "$IPT" -t nat -D POSTROUTING -j PI_LTE_NAT 2>/dev/null || true
@@ -412,6 +421,7 @@ wifi_ip="$(curl -fs --max-time 8 --interface "$WIFI_IFACE" https://api.ipify.org
 lte1_ip="$(ext_ip_port "${TS_IP:-127.0.0.1}" "$LTE1_PORT")"
 lte2_ip="$(ext_ip_port "${TS_IP:-127.0.0.1}" "$LTE2_PORT")"
 
+printf '마킹 모드: %s\n' "$(cat /run/pi-lte-mark.mode 2>/dev/null || echo unknown)"
 printf '\n%-8s %-24s %-18s\n' "대상" "인터페이스" "외부 IP"
 printf '%-8s %-24s %-18s\n' "관리" "$WIFI_IFACE (Wi-Fi)" "${wifi_ip:-미확인}"
 printf '%-8s %-24s %-18s\n' "1서버:80" "$LTE1_IFACE (LTE2)" "${lte1_ip:-미확인}"
