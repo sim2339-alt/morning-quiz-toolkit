@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sinymini 매일 새벽 05:30 안전 종료 -> 05:58 자동 기상 (rtcwake -m off)
+# sinymini 매일 새벽 05:30 안전 종료 -> 05:55 자동 기상 (rtcwake -m off)
 set -euo pipefail
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -33,14 +33,14 @@ if is_busy 80 || is_busy 81; then
   exit 0
 fi
 
-logger -t sinymini-rest "05:30 안전 종료 후 28분 뒤(05:58) 자동 기상 예약"
-exec /usr/sbin/rtcwake -m off -s 1680
+logger -t sinymini-rest "05:30 안전 종료 후 25분 뒤(05:55) 자동 기상 예약"
+exec /usr/sbin/rtcwake -m off -s 1500
 EOF
 SUDO chmod 0755 /usr/local/sbin/sinymini-rest.sh
 
 SUDO tee /etc/systemd/system/sinymini-rest.service >/dev/null <<'EOF'
 [Unit]
-Description=sinymini daily 05:30 rest and 05:58 wake via rtcwake
+Description=sinymini daily 05:30 rest and 05:55 wake via rtcwake
 
 [Service]
 Type=oneshot
